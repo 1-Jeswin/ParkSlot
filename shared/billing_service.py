@@ -6,8 +6,8 @@ from reportlab.lib import colors
 from reportlab.lib.units import mm
 from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, Image
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
-from shared.config import ICON_PNG_PATH, RECEIPTS_DIR
-from shared.database import get_db_connection, get_setting
+from shared.config import ICON_PNG_PATH, QR_DIR, RECEIPTS_DIR
+from shared.storage import read_collection, get_setting
 
 
 def compute_parking_fee(rate_per_hour: float, actual_entry_str: str,
@@ -46,7 +46,6 @@ def compute_parking_fee(rate_per_hour: float, actual_entry_str: str,
     except Exception:
         pass
 
-    # Base hours exclude extra overstay hours if overstayed, or full billable hours otherwise
     base_fee = round(billable_hours * rate_per_hour, 2)
     total_amount = round(base_fee + overstay_charge, 2)
 
@@ -63,62 +62,64 @@ def compute_parking_fee(rate_per_hour: float, actual_entry_str: str,
     }
 
 
+def _lookup_rate(rates: list[dict], facility_id: int, vehicle_type: str) -> float:
+    for r in rates:
+        if r.get("facility_id") == facility_id and r.get("vehicle_type") == vehicle_type:
+            return float(r.get("rate_per_hour", 30.0))
+    return 30.0
+
+
 def generate_pdf_receipt(booking_id: int, output_path: str = None) -> str:
-    """Generates a professional PDF parking receipt for a booking and returns the file path."""
-    conn = get_db_connection()
-    try:
-        cur = conn.cursor()
-        cur.execute(
-            """SELECT b.booking_id, b.booking_date, b.start_time, b.end_time, b.booking_status,
-                      u.full_name, u.email, u.phone_number,
-                      v.registration_number, v.vehicle_type, v.model,
-                      pf.name AS facility_name, pf.location AS facility_location,
-                      ps.slot_number, ps.floor_zone,
-                      COALESCE(pr.rate_per_hour, 30.0) AS rate_per_hour,
-                      sess.session_id, sess.actual_entry, sess.actual_exit,
-                      fp.duration_hours, fp.rate_applied, fp.overstay_charge, fp.amount, fp.payment_status, fp.method, fp.paid_at
-               FROM bookings b
-               JOIN users u ON b.user_id = u.user_id
-               JOIN vehicles v ON b.vehicle_id = v.vehicle_id
-               JOIN parking_slots ps ON b.slot_id = ps.slot_id
-               JOIN parking_facilities pf ON ps.facility_id = pf.facility_id
-               LEFT JOIN parking_rates pr ON (ps.facility_id = pr.facility_id AND ps.vehicle_type = pr.vehicle_type)
-               LEFT JOIN parking_sessions sess ON b.booking_id = sess.booking_id
-               LEFT JOIN fees_payments fp ON sess.session_id = fp.session_id
-               WHERE b.booking_id = ?
-               ORDER BY sess.session_id DESC LIMIT 1;""",
-            (booking_id,)
-        )
-        d = cur.fetchone()
-        if not d:
-            raise ValueError(f"Booking #{booking_id} not found.")
-    finally:
-        conn.close()
+    """Generates a professional PDF parking receipt from JSON data and returns the file path."""
+    bookings = read_collection("bookings")
+    b = next((x for x in bookings if x.get("booking_id") == booking_id), None)
+    if not b:
+        raise ValueError(f"Booking #{booking_id} not found.")
+
+    users = {u["user_id"]: u for u in read_collection("users")}
+    vehicles = {v["vehicle_id"]: v for v in read_collection("vehicles")}
+    slots = {s["slot_id"]: s for s in read_collection("parking_slots")}
+    facilities = {f["facility_id"]: f for f in read_collection("facilities")}
+    rates = read_collection("rates")
+    sessions = [s for s in read_collection("sessions") if s.get("booking_id") == booking_id]
+    payments = read_collection("payments")
+
+    u = users.get(b["user_id"], {})
+    v = vehicles.get(b["vehicle_id"], {})
+    sl = slots.get(b["slot_id"], {})
+    fac = facilities.get(sl.get("facility_id"), {})
+    sess = max(sessions, key=lambda x: x.get("session_id", 0)) if sessions else None
+    fp = next((p for p in reversed(payments) if sess and p.get("session_id") == sess.get("session_id")), None)
+
+    rate_per_hour = float(
+        b.get("rate_per_hour")
+        or _lookup_rate(rates, sl.get("facility_id"), sl.get("vehicle_type"))
+    )
 
     os.makedirs(RECEIPTS_DIR, exist_ok=True)
     if not output_path:
         output_path = os.path.join(RECEIPTS_DIR, f"ParkSlot_Receipt_B{booking_id}.pdf")
 
-    rate = float(d["rate_applied"] if d["rate_applied"] is not None else d["rate_per_hour"])
-    if d["duration_hours"] is not None:
-        dur_str = f"{float(d['duration_hours']):.1f} Hours"
-        hrs_val = float(d["duration_hours"])
+    rate = float(fp["rate_applied"] if fp and fp.get("rate_applied") is not None else rate_per_hour)
+    if fp and fp.get("duration_hours") is not None:
+        hrs_val = float(fp["duration_hours"])
+        dur_str = f"{hrs_val:.1f} Hours"
     else:
         try:
-            t1 = datetime.datetime.strptime(d["start_time"], "%H:%M")
-            t2 = datetime.datetime.strptime(d["end_time"], "%H:%M")
+            t1 = datetime.datetime.strptime(b["start_time"], "%H:%M")
+            t2 = datetime.datetime.strptime(b["end_time"], "%H:%M")
             hrs_val = max(1.0, round((t2 - t1).total_seconds() / 3600.0, 1))
         except Exception:
             hrs_val = 1.0
         dur_str = f"{hrs_val:.1f} Hours (Scheduled)"
 
-    overstay_chg = float(d["overstay_charge"] or 0.0)
-    final_amt = float(d["amount"] if d["amount"] is not None else round(hrs_val * rate + overstay_chg, 2))
+    overstay_chg = float((fp or {}).get("overstay_charge") or 0.0)
+    final_amt = float(fp["amount"] if fp and fp.get("amount") is not None else round(hrs_val * rate + overstay_chg, 2))
     base_amt = max(0.0, round(final_amt - overstay_chg, 2))
-    pay_status = d["payment_status"] or "Unpaid / Pending"
+    pay_status = (fp or {}).get("payment_status") or "Unpaid / Pending"
 
-    entry_str = d["actual_entry"] or f"{d['booking_date']} {d['start_time']}"
-    exit_str = d["actual_exit"] or f"{d['booking_date']} {d['end_time']} (Scheduled)"
+    entry_str = (sess or {}).get("actual_entry") or f"{b['booking_date']} {b['start_time']}"
+    exit_str = (sess or {}).get("actual_exit") or f"{b['booking_date']} {b['end_time']} (Scheduled)"
 
     doc = SimpleDocTemplate(output_path, pagesize=A4, rightMargin=20 * mm, leftMargin=20 * mm,
                             topMargin=18 * mm, bottomMargin=18 * mm)
@@ -148,11 +149,11 @@ def generate_pdf_receipt(booking_id: int, output_path: str = None) -> str:
 
     elements.append(Paragraph("Booking & Vehicle Details", section_style))
     info_rows = [
-        ["Booking ID", f"#{d['booking_id']}", "Booking Status", d["booking_status"]],
-        ["Customer Name", d["full_name"], "Phone", d["phone_number"]],
-        ["Vehicle Reg. No.", d["registration_number"], "Vehicle Type", d["vehicle_type"]],
-        ["Parking Facility", d["facility_name"], "Location", d["facility_location"]],
-        ["Slot Number", f"{d['slot_number']} ({d['floor_zone']})", "Payment Status", pay_status],
+        ["Booking ID", f"#{b['booking_id']}", "Booking Status", b.get("booking_status", "-")],
+        ["Customer Name", u.get("full_name", "-"), "Phone", u.get("phone_number", "-")],
+        ["Vehicle Reg. No.", v.get("registration_number", "-"), "Vehicle Type", v.get("vehicle_type", "-")],
+        ["Parking Facility", fac.get("name", "-"), "Location", fac.get("location", "-")],
+        ["Slot Number", f"{sl.get('slot_number', '-')} ({sl.get('floor_zone', '-')})", "Payment Status", pay_status],
         ["Entry Date & Time", str(entry_str), "Exit Date & Time", str(exit_str)],
     ]
     info_tbl = Table(info_rows, colWidths=[35 * mm, 50 * mm, 35 * mm, 50 * mm])
@@ -168,13 +169,19 @@ def generate_pdf_receipt(booking_id: int, output_path: str = None) -> str:
     elements.append(info_tbl)
     elements.append(Spacer(1, 12))
 
+    qr_path = os.path.join(QR_DIR, f"booking_{booking_id}.png")
+    if os.path.exists(qr_path):
+        elements.append(Paragraph("Digital Parking Ticket", section_style))
+        elements.append(Image(qr_path, width=32 * mm, height=32 * mm))
+        elements.append(Spacer(1, 8))
+
     elements.append(Paragraph("Fee Breakdown", section_style))
     fee_rows = [
         ["Description", "Details", "Amount (INR)"],
         ["Total Parking Duration", dur_str, "-"],
         ["Hourly Parking Rate", f"Rs. {rate:.2f} / hr", f"Rs. {base_amt:.2f}"],
         ["Overstay / Additional Charges", "Extra time beyond grace period", f"Rs. {overstay_chg:.2f}"],
-        ["Final Amount", f"Method: {d['method'] or 'Pending'}", f"Rs. {final_amt:.2f}"],
+        ["Final Amount", f"Method: {(fp or {}).get('method') or 'Pending'}", f"Rs. {final_amt:.2f}"],
     ]
     fee_tbl = Table(fee_rows, colWidths=[60 * mm, 70 * mm, 40 * mm])
     fee_tbl.setStyle(TableStyle([

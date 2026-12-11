@@ -1,0 +1,10 @@
+[
+  {
+    "session_id": 1,
+    "booking_id": 2,
+    "actual_entry": "2026-12-09 16:15:17",
+    "actual_exit": null,
+    "session_status": "Overdue",
+    "created_at": "2026-12-09 16:15:17"
+  }
+]

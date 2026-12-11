@@ -1,0 +1,11 @@
+[
+  {
+    "event_id": 1,
+    "session_id": 1,
+    "detected_at": "2026-12-09 16:15:18",
+    "overdue_duration_minutes": 60,
+    "overstay_charge": 45.0,
+    "resolution_status": "Notified",
+    "notes": "Auto-detected overstay"
+  }
+]

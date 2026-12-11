@@ -1,0 +1,14 @@
+[
+  {
+    "payment_id": 1,
+    "session_id": 1,
+    "duration_hours": 1,
+    "rate_applied": 30.0,
+    "overstay_charge": 90.0,
+    "amount": 120.0,
+    "payment_status": "Paid",
+    "method": "Card",
+    "notes": "Overstay: 61 mins",
+    "paid_at": "2026-12-09 16:14:56"
+  }
+]

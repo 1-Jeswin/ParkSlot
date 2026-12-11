@@ -1,0 +1,16 @@
+{
+  "overstay_grace_period_mins": "15",
+  "overstay_rate_multiplier": "1.5",
+  "booking_expiry_mins": "30",
+  "inactivity_timeout_mins": "15",
+  "max_login_attempts": "5",
+  "lockout_minutes": "5",
+  "default_hourly_rate_car": "30.0",
+  "default_hourly_rate_bike": "15.0",
+  "system_contact_email": "admin@parkslot.com",
+  "smtp_host": "",
+  "smtp_port": "587",
+  "smtp_user": "",
+  "smtp_password": "",
+  "smtp_from": ""
+}

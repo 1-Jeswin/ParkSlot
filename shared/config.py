@@ -3,8 +3,7 @@ from pathlib import Path
 
 # Base Paths
 BASE_DIR = Path(__file__).resolve().parent.parent
-DB_PATH = os.path.join(BASE_DIR, "parkslot.db")
-SCHEMA_PATH = os.path.join(BASE_DIR, "schema.sql")
+DATA_DIR = os.path.join(BASE_DIR, "data")
 ASSETS_DIR = os.path.join(BASE_DIR, "assets")
 QR_DIR = os.path.join(BASE_DIR, "assets", "qrcodes")
 RECEIPTS_DIR = os.path.join(BASE_DIR, "assets", "receipts")

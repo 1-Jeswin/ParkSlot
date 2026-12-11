@@ -1,13 +1,14 @@
 import tkinter as tk
 from tkinter import ttk, messagebox
 import customtkinter as ctk
-from shared.database import get_db_connection
+from shared.storage import read_collection
+from shared.parking_service import get_rate_for_slot
 
 
 STATUS_COLORS = {
     "Available":   ("#16A34A", "#FFFFFF", "Available"),
     "Occupied":    ("#DC2626", "#FFFFFF", "Occupied"),
-    "Reserved":    ("#D97706", "#FFFFFF", "Reserved"),
+    "Reserved":    ("#EAB308", "#0F172A", "Reserved"),
     "Maintenance": ("#64748B", "#FFFFFF", "Maintenance"),
     "Inactive":    ("#64748B", "#FFFFFF", "Maintenance"),
 }
@@ -16,12 +17,14 @@ STATUS_COLORS = {
 class ParkingMapFrame(tk.Frame):
     """Visual grid layout of parking slots color-coded by live status."""
 
-    def __init__(self, parent, owner_id: int = None, on_slot_click=None, dark_mode: bool = False):
+    def __init__(self, parent, owner_id: int = None, on_slot_click=None, dark_mode: bool = False,
+                 approved_only: bool = False):
         bg = "#0F172A" if dark_mode else "#F1F5F9"
         super().__init__(parent, bg=bg)
         self.owner_id = owner_id
         self.on_slot_click = on_slot_click
         self.dark_mode = dark_mode
+        self.approved_only = approved_only
         self.card_bg = "#111B38" if dark_mode else "#FFFFFF"
         self.fg = "#F8FAFC" if dark_mode else "#0F172A"
         self.fac_map = {}
@@ -59,19 +62,14 @@ class ParkingMapFrame(tk.Frame):
         self._load_facilities()
 
     def _load_facilities(self):
-        conn = get_db_connection()
-        try:
-            cur = conn.cursor()
-            if self.owner_id is not None:
-                cur.execute("SELECT facility_id, name FROM parking_facilities WHERE owner_id = ? ORDER BY name;",
-                            (self.owner_id,))
-            else:
-                cur.execute("SELECT facility_id, name FROM parking_facilities ORDER BY name;")
-            rows = cur.fetchall()
-        finally:
-            conn.close()
+        facs = read_collection("facilities")
+        if self.approved_only:
+            facs = [f for f in facs if f.get("approval_status", "Approved") == "Approved"]
+        if self.owner_id is not None:
+            facs = [f for f in facs if f.get("owner_id") == self.owner_id]
+        facs.sort(key=lambda f: f.get("name", ""))
 
-        self.fac_map = {r["name"]: r["facility_id"] for r in rows}
+        self.fac_map = {r["name"]: r["facility_id"] for r in facs}
         names = list(self.fac_map.keys())
         self.combo_fac["values"] = names
         if names and not self.combo_fac.get():
@@ -88,22 +86,25 @@ class ParkingMapFrame(tk.Frame):
             return
 
         fac_id = self.fac_map[fac_name]
-        conn = get_db_connection()
-        try:
-            cur = conn.cursor()
-            cur.execute(
-                """SELECT ps.slot_id, ps.slot_number, ps.vehicle_type, ps.floor_zone, ps.current_status,
-                          pf.name AS facility_name, pf.location, COALESCE(pr.rate_per_hour, 30.0) AS rate
-                   FROM parking_slots ps
-                   JOIN parking_facilities pf ON ps.facility_id = pf.facility_id
-                   LEFT JOIN parking_rates pr ON (ps.facility_id = pr.facility_id AND ps.vehicle_type = pr.vehicle_type)
-                   WHERE ps.facility_id = ?
-                   ORDER BY ps.slot_number ASC;""",
-                (fac_id,)
-            )
-            slots = [dict(r) for r in cur.fetchall()]
-        finally:
-            conn.close()
+        facs = {f["facility_id"]: f for f in read_collection("facilities")}
+        fac = facs.get(fac_id, {})
+        rates = read_collection("rates")
+        raw_slots = [s for s in read_collection("parking_slots") if s.get("facility_id") == fac_id]
+        raw_slots.sort(key=lambda s: s.get("slot_number", ""))
+
+        slots = [
+            {
+                "slot_id": s["slot_id"],
+                "slot_number": s["slot_number"],
+                "vehicle_type": s["vehicle_type"],
+                "floor_zone": s.get("floor_zone", "Ground"),
+                "current_status": s.get("current_status", "Available"),
+                "facility_name": fac.get("name", fac_name),
+                "location": fac.get("location", ""),
+                "rate": get_rate_for_slot(rates, fac_id, s["vehicle_type"]),
+            }
+            for s in raw_slots
+        ]
 
         if not slots:
             tk.Label(self.grid_scroll, text="No slots configured for this facility.",

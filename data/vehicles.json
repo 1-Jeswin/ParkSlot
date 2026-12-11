@@ -1,0 +1,38 @@
+[
+  {
+    "vehicle_id": 1,
+    "user_id": 1,
+    "registration_number": "KL-01-AB-1234",
+    "vehicle_type": "Car",
+    "model": "Maruti Swift",
+    "colour": "White",
+    "created_at": "2026-12-09 16:14:22"
+  },
+  {
+    "vehicle_id": 2,
+    "user_id": 1,
+    "registration_number": "KL-05-CD-5678",
+    "vehicle_type": "Bike",
+    "model": "Honda Activa",
+    "colour": "Black",
+    "created_at": "2026-12-09 16:14:22"
+  },
+  {
+    "vehicle_id": 3,
+    "user_id": 2,
+    "registration_number": "KL-99-JS-0001",
+    "vehicle_type": "Car",
+    "model": "Test EV",
+    "colour": "Blue",
+    "created_at": "2026-12-09 16:15:17"
+  },
+  {
+    "vehicle_id": 4,
+    "user_id": 4,
+    "registration_number": "KL66 4530",
+    "vehicle_type": "Car",
+    "model": "alto",
+    "colour": "red",
+    "created_at": "2026-12-09 18:08:15"
+  }
+]

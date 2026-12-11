@@ -5,6 +5,7 @@ from PIL import Image, ImageTk
 import customtkinter as ctk
 from shared.config import COLORS, FONTS, ICON_PNG_PATH, ICON_ICO_PATH
 from shared.notification_service import get_notifications, mark_all_read
+from shared.storage import read_collection
 
 
 def set_window_icon(window):
@@ -225,24 +226,54 @@ def create_sidebar_shell(container, portal_name: str, user_label: str,
 
 def show_qr_popup(parent, booking_id: int, qr_path: str, token: str):
     """Displays a modal popup with the booking QR code image and copyable token."""
+    booking = next(
+        (b for b in read_collection("bookings") if b.get("booking_id") == booking_id),
+        None,
+    )
+    if not booking:
+        raise ValueError(f"Booking #{booking_id} not found.")
+    slot = next(
+        (s for s in read_collection("parking_slots") if s.get("slot_id") == booking.get("slot_id")),
+        {},
+    )
+    facility = next(
+        (f for f in read_collection("facilities") if f.get("facility_id") == slot.get("facility_id")),
+        {},
+    )
+    vehicle = next(
+        (v for v in read_collection("vehicles") if v.get("vehicle_id") == booking.get("vehicle_id")),
+        {},
+    )
+    user = next(
+        (u for u in read_collection("users") if u.get("user_id") == booking.get("user_id")),
+        {},
+    )
     win = tk.Toplevel(parent)
     win.title(f"Booking QR Pass — #{booking_id}")
-    win.geometry("380x470")
+    win.geometry("420x590")
     win.resizable(False, False)
     win.configure(bg="#FFFFFF")
     win.grab_set()
 
     tk.Label(win, text=f"ParkSlot QR Pass #{booking_id}", font=("Segoe UI", 14, "bold"),
              bg="#FFFFFF", fg="#0F172A").pack(pady=(16, 4))
+    ticket_text = (
+        f"{user.get('full_name', '-')}  •  {vehicle.get('registration_number', '-')}\n"
+        f"{facility.get('name', '-')} — {facility.get('location', '-')}\n"
+        f"Slot {slot.get('slot_number', '-')}  •  {booking.get('booking_date', '')}\n"
+        f"{booking.get('start_time', '')} - {booking.get('end_time', '')}"
+    )
+    tk.Label(win, text=ticket_text, font=("Segoe UI", 9), bg="#FFFFFF",
+             fg="#334155", justify="center", wraplength=380).pack(pady=(0, 8))
     tk.Label(win, text="Present this QR code at the parking gate for Entry & Exit.",
-             font=("Segoe UI", 9), bg="#FFFFFF", fg="#64748B").pack(pady=(0, 10))
+             font=("Segoe UI", 8), bg="#FFFFFF", fg="#64748B").pack(pady=(0, 8))
 
     if os.path.exists(qr_path):
-        pil_img = Image.open(qr_path).resize((240, 240))
+        pil_img = Image.open(qr_path).resize((220, 220))
         tk_img = ImageTk.PhotoImage(pil_img)
         lbl = tk.Label(win, image=tk_img, bg="#FFFFFF", bd=1, relief="solid")
         lbl.image = tk_img
-        lbl.pack(pady=8)
+        lbl.pack(pady=6)
 
     tk.Label(win, text="Verification Token:", font=("Segoe UI", 9, "bold"),
              bg="#FFFFFF", fg="#334155").pack(pady=(8, 2))

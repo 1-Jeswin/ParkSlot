@@ -3,7 +3,7 @@ from tkinter import ttk, messagebox, filedialog
 import datetime
 import csv
 import customtkinter as ctk
-from shared.database import get_db_connection, init_db, get_setting
+from shared.storage import init_storage, read_collection, storage_transaction, get_setting, set_settings
 from shared.security import (
     verify_password, upgrade_legacy_password_if_needed,
     check_login_lockout, record_failed_login, clear_login_attempts,
@@ -11,12 +11,15 @@ from shared.security import (
 from shared.ui_helpers import apply_global_styles, create_sidebar_shell, InactivityManager
 from shared.qr_service import scan_qr_from_webcam, decode_qr_from_image, verify_and_process_qr
 from shared.billing_service import compute_parking_fee, generate_pdf_receipt
-from shared.notification_service import create_notification
 from shared.parking_service import (
+    cancel_booking_atomic, reallocate_slot_atomic, get_rate_for_slot,
     release_expired_reservations, detect_and_log_overstays, process_waitlist_for_slot,
+    schedule_parking_automation,
 )
 from shared.map_widget import ParkingMapFrame
 from shared.analytics_service import AnalyticsDashboardFrame
+from shared.community_service import update_complaint
+from shared.activity_logger import log_activity
 
 
 class AdminApp(tk.Tk):
@@ -69,7 +72,8 @@ class AdminApp(tk.Tk):
             timeout_mins = 15
         self.inactivity = InactivityManager(self, timeout_mins, self._on_inactivity_logout)
 
-        init_db()
+        init_storage()
+        schedule_parking_automation(self)
         self.show_login()
 
     def clear_container(self):
@@ -78,6 +82,7 @@ class AdminApp(tk.Tk):
 
     def _on_inactivity_logout(self):
         if self.current_admin:
+            log_activity("Admin", self.current_admin["admin_id"], "Session expired")
             self.current_admin = None
             messagebox.showwarning("Session Expired", "Administrator session timed out due to inactivity.")
             self.show_login()
@@ -95,6 +100,10 @@ class AdminApp(tk.Tk):
             ("waitlist",  "⏳ Waiting List", self.show_waitlist_management),
             ("slots",     "🅿️ Slot Control", self.show_slot_management),
             ("users",     "👥 User Management", self.show_user_management),
+            ("owners",    "✅ Owner Verification", self.show_owner_verification),
+            ("facilities", "🏢 Parking Approval", self.show_facility_approvals),
+            ("complaints", "📝 Complaints", self.show_complaint_management),
+            ("activity",  "📜 Activity Logs", self.show_activity_logs),
             ("vehicles",  "🚘 Vehicle Registry", self.show_vehicle_management),
             ("bookings",  "📅 All Bookings", self.show_booking_management),
             ("payments",  "💳 Fees & Payments", self.show_payment_details),
@@ -124,6 +133,7 @@ class AdminApp(tk.Tk):
     def logout(self):
         if messagebox.askyesno("Admin Logout", "Exit Admin Console?"):
             self.inactivity.stop()
+            log_activity("Admin", self.current_admin["admin_id"], "Logout")
             self.current_admin = None
             self.show_login()
 
@@ -171,33 +181,29 @@ class AdminApp(tk.Tk):
                 messagebox.showwarning("Validation Error", "Please provide credentials.")
                 return
 
-            conn = get_db_connection()
-            try:
-                locked, lock_msg = check_login_lockout(conn, "Admin", u)
-                if locked:
-                    messagebox.showerror("Account Locked", lock_msg)
-                    return
+            locked, lock_msg = check_login_lockout("Admin", u)
+            if locked:
+                messagebox.showerror("Account Locked", lock_msg)
+                return
 
-                cur = conn.cursor()
-                cur.execute("SELECT admin_id, username, email, password_hash, status FROM admins WHERE username = ? OR email = ?;", (u, u))
-                row = cur.fetchone()
-                if not row or not verify_password(p, row["password_hash"]):
-                    try:
-                        max_att = int(get_setting("max_login_attempts", "5") or 5)
-                        lock_m = int(get_setting("lockout_minutes", "5") or 5)
-                    except ValueError:
-                        max_att, lock_m = 5, 5
-                    messagebox.showerror("Access Denied", record_failed_login(conn, "Admin", u, max_att, lock_m))
-                    return
-                if row["status"] != "Active":
-                    messagebox.showerror("Suspended", "Admin account inactive.")
-                    return
+            admins = read_collection("admins")
+            row = next((a for a in admins if a.get("username") == u or a.get("email") == u), None)
+            if not row or not verify_password(p, row.get("password_hash", "")):
+                try:
+                    max_att = int(get_setting("max_login_attempts", "5") or 5)
+                    lock_m = int(get_setting("lockout_minutes", "5") or 5)
+                except ValueError:
+                    max_att, lock_m = 5, 5
+                messagebox.showerror("Access Denied", record_failed_login("Admin", u, max_att, lock_m))
+                return
+            if row.get("status") != "Active":
+                messagebox.showerror("Suspended", "Admin account inactive.")
+                return
 
-                clear_login_attempts(conn, "Admin", u)
-                upgrade_legacy_password_if_needed(conn, "admins", "admin_id", row["admin_id"], p, row["password_hash"])
-                self.current_admin = dict(row)
-            finally:
-                conn.close()
+            clear_login_attempts("Admin", u)
+            upgrade_legacy_password_if_needed("admins", "admin_id", row["admin_id"], p, row["password_hash"])
+            self.current_admin = dict(row)
+            log_activity("Admin", row["admin_id"], "Login")
 
             self.inactivity.start()
             self.show_dashboard()
@@ -220,22 +226,18 @@ class AdminApp(tk.Tk):
         main_area = tk.Frame(content, bg=DT["bg"], padx=20, pady=14)
         main_area.pack(fill="both", expand=True)
 
-        conn = get_db_connection()
-        cur = conn.cursor()
-        cur.execute("SELECT COUNT(*) FROM parking_slots WHERE current_status='Available';")
-        avail_slots = cur.fetchone()[0]
-        cur.execute("SELECT COUNT(*) FROM parking_slots WHERE current_status='Occupied';")
-        occ_slots = cur.fetchone()[0]
-        cur.execute("SELECT COUNT(*) FROM parking_slots WHERE current_status='Reserved';")
-        res_slots = cur.fetchone()[0]
-        cur.execute("SELECT COUNT(*) FROM parking_sessions WHERE session_status IN ('Active', 'Overdue');")
-        active_sessions = cur.fetchone()[0]
+        slots = read_collection("parking_slots")
+        avail_slots = sum(1 for s in slots if s.get("current_status") == "Available")
+        occ_slots = sum(1 for s in slots if s.get("current_status") == "Occupied")
+        res_slots = sum(1 for s in slots if s.get("current_status") == "Reserved")
+        active_sessions = sum(1 for s in read_collection("sessions") if s.get("session_status") in ("Active", "Overdue"))
         today_str = datetime.date.today().strftime("%Y-%m-%d")
-        cur.execute("SELECT COUNT(*) FROM bookings WHERE booking_date=?;", (today_str,))
-        today_bookings = cur.fetchone()[0]
-        cur.execute("SELECT COALESCE(SUM(amount),0.0) FROM fees_payments WHERE date(paid_at)=date('now') AND payment_status='Paid';")
-        today_rev = cur.fetchone()[0]
-        conn.close()
+        today_bookings = sum(1 for b in read_collection("bookings") if b.get("booking_date") == today_str)
+        today_rev = sum(
+            float(p.get("amount") or 0.0)
+            for p in read_collection("payments")
+            if p.get("payment_status") == "Paid" and str(p.get("paid_at") or "").startswith(today_str)
+        )
 
         kpi_row = tk.Frame(main_area, bg=DT["bg"])
         kpi_row.pack(fill="x", pady=(0, 12))
@@ -254,6 +256,31 @@ class AdminApp(tk.Tk):
             tk.Label(kpi, text=val, font=("Segoe UI", 17, "bold"), fg=color, bg=DT["surface"]).pack()
             tk.Label(kpi, text=label, font=("Segoe UI", 8), fg=DT["text_muted"], bg=DT["surface"]).pack()
 
+        users = read_collection("users")
+        owners = read_collection("owners")
+        facilities = read_collection("facilities")
+        bookings = read_collection("bookings")
+        all_revenue = sum(
+            float(payment.get("amount") or 0)
+            for payment in read_collection("payments")
+            if payment.get("payment_status") == "Paid"
+        )
+        totals_row = tk.Frame(main_area, bg=DT["bg"])
+        totals_row.pack(fill="x", pady=(0, 12))
+        for label, value, color in [
+            ("Users", len(users), "#38BDF8"),
+            ("Owners", len(owners), "#A78BFA"),
+            ("Parking Locations", len(facilities), "#F59E0B"),
+            ("Total Slots", len(slots), "#64748B"),
+            ("All Bookings", len(bookings), "#818CF8"),
+            ("Total Revenue", f"₹{all_revenue:.0f}", "#34D399"),
+        ]:
+            kpi = tk.Frame(totals_row, bg=DT["surface"], padx=12, pady=8,
+                           highlightthickness=1, highlightbackground=DT["border"])
+            kpi.pack(side="left", fill="both", expand=True, padx=4)
+            tk.Label(kpi, text=str(value), font=("Segoe UI", 14, "bold"), fg=color, bg=DT["surface"]).pack()
+            tk.Label(kpi, text=label, font=("Segoe UI", 8), fg=DT["text_muted"], bg=DT["surface"]).pack()
+
         if overstays:
             alert = tk.Frame(main_area, bg=DT["alert_bg"], padx=16, pady=8)
             alert.pack(fill="x", pady=(0, 12))
@@ -262,7 +289,6 @@ class AdminApp(tk.Tk):
             tk.Button(alert, text="Resolve →", font=("Segoe UI", 9, "bold"), bg="#7F1D1D", fg="#FEE2E2",
                       bd=0, padx=10, pady=2, cursor="hand2", command=self.show_overstay_monitoring).pack(side="right")
 
-        # Embedded quick analytics preview on dashboard
         AnalyticsDashboardFrame(main_area, owner_id=None, dark_mode=True).pack(fill="both", expand=True)
 
     def show_analytics(self):
@@ -279,11 +305,13 @@ class AdminApp(tk.Tk):
                 return
             next_st = "Maintenance" if cur_st == "Available" else "Available"
             if messagebox.askyesno("Admin Override", f"Set Slot {slot['slot_number']} to '{next_st}'?"):
-                conn = get_db_connection()
-                cur = conn.cursor()
-                cur.execute("UPDATE parking_slots SET current_status = ? WHERE slot_id = ?;", (next_st, slot["slot_id"]))
-                conn.commit()
-                conn.close()
+                with storage_transaction() as tx:
+                    for s in tx.get("parking_slots"):
+                        if s.get("slot_id") == slot["slot_id"]:
+                            s["current_status"] = next_st
+                            tx.mark_dirty("parking_slots")
+                            break
+                    tx.commit()
                 if next_st == "Available":
                     process_waitlist_for_slot(slot["slot_id"])
                 refresh_fn()
@@ -333,33 +361,36 @@ class AdminApp(tk.Tk):
                     messagebox.showerror("QR Error", res["message"])
                 return
 
-            conn = get_db_connection()
-            cur = conn.cursor()
-            cur.execute(
-                """SELECT b.booking_id, u.full_name, v.registration_number, v.vehicle_type,
-                          pf.name, ps.slot_number, ps.slot_id, b.booking_date, b.start_time, b.end_time, b.booking_status
-                   FROM bookings b
-                   JOIN users u ON b.user_id = u.user_id
-                   JOIN vehicles v ON b.vehicle_id = v.vehicle_id
-                   JOIN parking_slots ps ON b.slot_id = ps.slot_id
-                   JOIN parking_facilities pf ON ps.facility_id = pf.facility_id
-                   WHERE (b.booking_id = ? OR v.registration_number = ?)
-                     AND b.booking_status IN ('Confirmed', 'Checked-in')
-                   ORDER BY b.booking_id DESC LIMIT 1;""",
-                (val, val.upper())
-            )
-            row = cur.fetchone()
-            conn.close()
-            if not row:
+            users = {u["user_id"]: u for u in read_collection("users")}
+            vehs = {v["vehicle_id"]: v for v in read_collection("vehicles")}
+            slots = {s["slot_id"]: s for s in read_collection("parking_slots")}
+            facs = {f["facility_id"]: f for f in read_collection("facilities")}
+            bookings = sorted(read_collection("bookings"), key=lambda b: b.get("booking_id", 0), reverse=True)
+
+            match = None
+            for b in bookings:
+                if b.get("booking_status") not in ("Confirmed", "Checked-in"):
+                    continue
+                v = vehs.get(b["vehicle_id"], {})
+                if str(b["booking_id"]) == val or v.get("registration_number", "").upper() == val.upper():
+                    match = b
+                    break
+
+            if not match:
                 messagebox.showerror("Not Found", "No active or confirmed booking found.")
                 self.selected_checkin_booking = None
                 return
-            self.selected_checkin_booking = dict(row)
+
+            u = users.get(match["user_id"], {})
+            v = vehs.get(match["vehicle_id"], {})
+            sl = slots.get(match["slot_id"], {})
+            fac = facs.get(sl.get("facility_id"), {})
+            self.selected_checkin_booking = dict(match)
             lbl_details.config(
-                text=(f"Booking ID: #{row['booking_id']} (Status: {row['booking_status']})\n"
-                      f"Driver: {row['full_name']} | Vehicle: {row['registration_number']} ({row['vehicle_type']})\n"
-                      f"Facility: {row['name']} | Slot: {row['slot_number']}\n"
-                      f"Scheduled: {row['booking_date']} ({row['start_time']} - {row['end_time']})"),
+                text=(f"Booking ID: #{match['booking_id']} (Status: {match['booking_status']})\n"
+                      f"Driver: {u.get('full_name', '-')} | Vehicle: {v.get('registration_number', '-')} ({v.get('vehicle_type', '-')})\n"
+                      f"Facility: {fac.get('name', '-')} | Slot: {sl.get('slot_number', '-')}\n"
+                      f"Scheduled: {match['booking_date']} ({match['start_time']} - {match['end_time']})"),
                 fg=DT["text"]
             )
 
@@ -393,7 +424,10 @@ class AdminApp(tk.Tk):
                 else:
                     messagebox.showerror("No QR", "No QR code detected in image.")
 
-        self._dark_btn(card, "🔍 Search / Verify", search_booking, color=DT["btn_primary"])
+        tk.Button(card, text="🔍 Search / Verify", command=search_booking,
+                  font=("Segoe UI", 9, "bold"), bg=DT["btn_primary"], fg="#FFFFFF",
+                  activebackground=DT["btn_primary"], activeforeground="#fff",
+                  bd=0, padx=14, pady=6, cursor="hand2").grid(row=1, column=2, padx=8)
         btn_row = tk.Frame(info_card, bg=DT["surface"])
         btn_row.pack(fill="x")
         self._dark_btn(btn_row, "✓ Confirm Vehicle Entry", confirm_checkin, color=DT["btn_success"])
@@ -439,24 +473,29 @@ class AdminApp(tk.Tk):
         def load_active():
             for r in tree.get_children():
                 tree.delete(r)
-            conn = get_db_connection()
-            cur = conn.cursor()
-            cur.execute(
-                """SELECT ps.session_id, b.booking_id, v.registration_number, u.full_name,
-                          pf.name, psl.slot_number, ps.actual_entry, (b.booking_date || ' ' || b.end_time),
-                          COALESCE(pr.rate_per_hour, 30.0)
-                   FROM parking_sessions ps
-                   JOIN bookings b ON ps.booking_id = b.booking_id
-                   JOIN users u ON b.user_id = u.user_id
-                   JOIN vehicles v ON b.vehicle_id = v.vehicle_id
-                   JOIN parking_slots psl ON b.slot_id = psl.slot_id
-                   JOIN parking_facilities pf ON psl.facility_id = pf.facility_id
-                   LEFT JOIN parking_rates pr ON (psl.facility_id = pr.facility_id AND psl.vehicle_type = pr.vehicle_type)
-                   WHERE ps.session_status IN ('Active', 'Overdue');"""
-            )
-            for row in cur.fetchall():
-                tree.insert("", "end", values=tuple(row))
-            conn.close()
+            bookings = {b["booking_id"]: b for b in read_collection("bookings")}
+            users = {u["user_id"]: u for u in read_collection("users")}
+            vehs = {v["vehicle_id"]: v for v in read_collection("vehicles")}
+            slots = {s["slot_id"]: s for s in read_collection("parking_slots")}
+            facs = {f["facility_id"]: f for f in read_collection("facilities")}
+            rates = read_collection("rates")
+
+            for sess in read_collection("sessions"):
+                if sess.get("session_status") not in ("Active", "Overdue"):
+                    continue
+                b = bookings.get(sess["booking_id"], {})
+                u = users.get(b.get("user_id"), {})
+                v = vehs.get(b.get("vehicle_id"), {})
+                sl = slots.get(b.get("slot_id"), {})
+                fac = facs.get(sl.get("facility_id"), {})
+                rate = float(b.get("rate_per_hour") or get_rate_for_slot(
+                    rates, sl.get("facility_id"), sl.get("vehicle_type")
+                ))
+                tree.insert("", "end", values=(
+                    sess["session_id"], b.get("booking_id", "-"), v.get("registration_number", "-"),
+                    u.get("full_name", "-"), fac.get("name", "-"), sl.get("slot_number", "-"),
+                    sess.get("actual_entry", ""), f"{b.get('booking_date', '')} {b.get('end_time', '')}", rate
+                ))
 
         def do_checkout():
             sel = tree.selection()
@@ -518,23 +557,27 @@ class AdminApp(tk.Tk):
         def load_overstays():
             for r in tree.get_children():
                 tree.delete(r)
-            conn = get_db_connection()
-            cur = conn.cursor()
-            cur.execute(
-                """SELECT oe.event_id, oe.session_id, b.booking_id, v.registration_number, u.full_name, u.phone_number,
-                          pf.name, psl.slot_number, oe.overdue_duration_minutes, COALESCE(oe.overstay_charge, 0.0), oe.resolution_status
-                   FROM overstay_events oe
-                   JOIN parking_sessions ps ON oe.session_id = ps.session_id
-                   JOIN bookings b ON ps.booking_id = b.booking_id
-                   JOIN users u ON b.user_id = u.user_id
-                   JOIN vehicles v ON b.vehicle_id = v.vehicle_id
-                   JOIN parking_slots psl ON b.slot_id = psl.slot_id
-                   JOIN parking_facilities pf ON psl.facility_id = pf.facility_id
-                   ORDER BY oe.event_id DESC;"""
-            )
-            for row in cur.fetchall():
-                tree.insert("", "end", values=tuple(row))
-            conn.close()
+            sessions = {s["session_id"]: s for s in read_collection("sessions")}
+            bookings = {b["booking_id"]: b for b in read_collection("bookings")}
+            users = {u["user_id"]: u for u in read_collection("users")}
+            vehs = {v["vehicle_id"]: v for v in read_collection("vehicles")}
+            slots = {s["slot_id"]: s for s in read_collection("parking_slots")}
+            facs = {f["facility_id"]: f for f in read_collection("facilities")}
+
+            for oe in sorted(read_collection("overstays"), key=lambda x: x.get("event_id", 0), reverse=True):
+                sess = sessions.get(oe.get("session_id"), {})
+                b = bookings.get(sess.get("booking_id"), {})
+                u = users.get(b.get("user_id"), {})
+                v = vehs.get(b.get("vehicle_id"), {})
+                sl = slots.get(b.get("slot_id"), {})
+                fac = facs.get(sl.get("facility_id"), {})
+                tree.insert("", "end", values=(
+                    oe["event_id"], oe["session_id"], b.get("booking_id", "-"),
+                    v.get("registration_number", "-"), u.get("full_name", "-"), u.get("phone_number", "-"),
+                    fac.get("name", "-"), sl.get("slot_number", "-"),
+                    oe.get("overdue_duration_minutes", 0), float(oe.get("overstay_charge", 0.0)),
+                    oe.get("resolution_status", "Pending")
+                ))
 
         btn_row = tk.Frame(card, bg=DT["surface"])
         btn_row.pack(fill="x", pady=(12, 0))
@@ -568,21 +611,22 @@ class AdminApp(tk.Tk):
         def load_conflicts():
             for r in tree.get_children():
                 tree.delete(r)
-            conn = get_db_connection()
-            cur = conn.cursor()
-            cur.execute(
-                """SELECT b.booking_id, u.full_name, v.registration_number, pf.name, psl.slot_number,
-                          (b.booking_date || ' ' || b.start_time || '-' || b.end_time)
-                   FROM bookings b
-                   JOIN users u ON b.user_id = u.user_id
-                   JOIN vehicles v ON b.vehicle_id = v.vehicle_id
-                   JOIN parking_slots psl ON b.slot_id = psl.slot_id
-                   JOIN parking_facilities pf ON psl.facility_id = pf.facility_id
-                   WHERE b.booking_status = 'Confirmed' AND psl.current_status = 'Occupied';"""
-            )
-            for row in cur.fetchall():
-                tree.insert("", "end", values=tuple(row))
-            conn.close()
+            users = {u["user_id"]: u for u in read_collection("users")}
+            vehs = {v["vehicle_id"]: v for v in read_collection("vehicles")}
+            slots = {s["slot_id"]: s for s in read_collection("parking_slots")}
+            facs = {f["facility_id"]: f for f in read_collection("facilities")}
+
+            for b in read_collection("bookings"):
+                sl = slots.get(b.get("slot_id"), {})
+                if b.get("booking_status") == "Confirmed" and sl.get("current_status") == "Occupied":
+                    u = users.get(b.get("user_id"), {})
+                    v = vehs.get(b.get("vehicle_id"), {})
+                    fac = facs.get(sl.get("facility_id"), {})
+                    tree.insert("", "end", values=(
+                        b["booking_id"], u.get("full_name", "-"), v.get("registration_number", "-"),
+                        fac.get("name", "-"), sl.get("slot_number", "-"),
+                        f"{b['booking_date']} {b['start_time']}-{b['end_time']}"
+                    ))
 
         def reassign_slot():
             sel = tree.selection()
@@ -590,40 +634,11 @@ class AdminApp(tk.Tk):
                 messagebox.showwarning("Select", "Select a conflicting reservation.")
                 return
             b_id = tree.item(sel[0])["values"][0]
-            conn = get_db_connection()
-            cur = conn.cursor()
-            cur.execute("SELECT user_id, vehicle_id, slot_id, booking_date, start_time, end_time FROM bookings WHERE booking_id = ?;", (b_id,))
-            b_info = cur.fetchone()
-            curr_slot_id = b_info["slot_id"]
-            cur.execute("SELECT facility_id, vehicle_type FROM parking_slots WHERE slot_id = ?;", (curr_slot_id,))
-            s_info = cur.fetchone()
-
-            cur.execute(
-                """SELECT slot_id, slot_number FROM parking_slots
-                   WHERE facility_id = ? AND vehicle_type = ? AND current_status = 'Available' AND slot_id != ? LIMIT 1;""",
-                (s_info["facility_id"], s_info["vehicle_type"], curr_slot_id)
-            )
-            alt = cur.fetchone()
-            if alt:
-                cur.execute("UPDATE bookings SET slot_id = ? WHERE booking_id = ?;", (alt["slot_id"], b_id))
-                cur.execute("UPDATE parking_slots SET current_status = 'Reserved' WHERE slot_id = ?;", (alt["slot_id"],))
-                cur.execute("INSERT INTO slot_reallocations (booking_id, old_slot_id, new_slot_id, reason) VALUES (?, ?, ?, 'Automated Overstay Reallocation');",
-                            (b_id, curr_slot_id, alt["slot_id"]))
-                conn.commit()
-                create_notification("User", b_info["user_id"], "Slot Reallocated",
-                                    f"Booking #{b_id} was moved to Slot {alt['slot_number']} due to an overstay.", event_type="info")
-                messagebox.showinfo("Reallocated", f"Booking #{b_id} moved to Slot {alt['slot_number']}!")
+            reallocated, msg, _ = reallocate_slot_atomic(b_id)
+            if reallocated:
+                messagebox.showinfo("Reallocated", msg)
             else:
-                cur.execute(
-                    """INSERT INTO waitlist (booking_id, user_id, facility_id, vehicle_id, vehicle_type, booking_date, requested_start, requested_end, queue_status)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Waiting');""",
-                    (b_id, b_info["user_id"], s_info["facility_id"], b_info["vehicle_id"],
-                     s_info["vehicle_type"], b_info["booking_date"], b_info["start_time"], b_info["end_time"])
-                )
-                cur.execute("UPDATE bookings SET booking_status = 'Waitlisted' WHERE booking_id = ?;", (b_id,))
-                conn.commit()
-                messagebox.showwarning("Waitlisted", f"No alternative slots available. Booking #{b_id} moved to WAITLIST.")
-            conn.close()
+                messagebox.showwarning("Waitlisted", msg)
             load_conflicts()
 
         btn_row = tk.Frame(card, bg=DT["surface"])
@@ -655,20 +670,16 @@ class AdminApp(tk.Tk):
         def load_wl():
             for r in tree.get_children():
                 tree.delete(r)
-            conn = get_db_connection()
-            cur = conn.cursor()
-            cur.execute(
-                """SELECT w.waitlist_id, COALESCE(u.full_name, '-'), COALESCE(pf.name, '-'), w.vehicle_type,
-                          COALESCE(w.booking_date, '-'), (w.requested_start || '-' || w.requested_end),
-                          w.priority_order, w.queue_status
-                   FROM waitlist w
-                   LEFT JOIN users u ON w.user_id = u.user_id
-                   LEFT JOIN parking_facilities pf ON w.facility_id = pf.facility_id
-                   ORDER BY w.priority_order ASC, w.waitlist_id ASC;"""
-            )
-            for row in cur.fetchall():
-                tree.insert("", "end", values=tuple(row))
-            conn.close()
+            users = {u["user_id"]: u.get("full_name", "-") for u in read_collection("users")}
+            facs = {f["facility_id"]: f.get("name", "-") for f in read_collection("facilities")}
+            wl = sorted(read_collection("waitlist"), key=lambda w: (int(w.get("priority_order", 1)), int(w.get("waitlist_id", 0))))
+            for w in wl:
+                tree.insert("", "end", values=(
+                    w["waitlist_id"], users.get(w.get("user_id"), "-"), facs.get(w.get("facility_id"), "-"),
+                    w.get("vehicle_type", "Car"), w.get("booking_date") or "-",
+                    f"{w.get('requested_start', '')}-{w.get('requested_end', '')}",
+                    w.get("priority_order", 1), w.get("queue_status", "Waiting")
+                ))
 
         btn_row = tk.Frame(card, bg=DT["surface"])
         btn_row.pack(fill="x", pady=(12, 0))
@@ -698,17 +709,14 @@ class AdminApp(tk.Tk):
         def load_all_slots():
             for r in tree.get_children():
                 tree.delete(r)
-            conn = get_db_connection()
-            cur = conn.cursor()
-            cur.execute(
-                """SELECT ps.slot_id, pf.name, ps.slot_number, ps.vehicle_type, ps.floor_zone, ps.current_status
-                   FROM parking_slots ps
-                   JOIN parking_facilities pf ON ps.facility_id = pf.facility_id
-                   ORDER BY pf.name, ps.slot_number;"""
-            )
-            for row in cur.fetchall():
-                tree.insert("", "end", values=tuple(row))
-            conn.close()
+            facs = {f["facility_id"]: f.get("name", "-") for f in read_collection("facilities")}
+            slots = read_collection("parking_slots")
+            slots.sort(key=lambda s: (facs.get(s.get("facility_id"), ""), s.get("slot_number", "")))
+            for s in slots:
+                tree.insert("", "end", values=(
+                    s["slot_id"], facs.get(s.get("facility_id"), "-"),
+                    s["slot_number"], s["vehicle_type"], s.get("floor_zone", "Ground"), s["current_status"]
+                ))
 
         def set_status(new_status):
             sel = tree.selection()
@@ -716,11 +724,13 @@ class AdminApp(tk.Tk):
                 messagebox.showwarning("Select Slot", "Select a slot to modify.")
                 return
             s_id = tree.item(sel[0])["values"][0]
-            conn = get_db_connection()
-            cur = conn.cursor()
-            cur.execute("UPDATE parking_slots SET current_status = ? WHERE slot_id = ?;", (new_status, s_id))
-            conn.commit()
-            conn.close()
+            with storage_transaction() as tx:
+                for s in tx.get("parking_slots"):
+                    if s.get("slot_id") == s_id:
+                        s["current_status"] = new_status
+                        tx.mark_dirty("parking_slots")
+                        break
+                tx.commit()
             if new_status == "Available":
                 process_waitlist_for_slot(s_id)
             load_all_slots()
@@ -744,6 +754,13 @@ class AdminApp(tk.Tk):
         card = tk.Frame(main_area, bg=DT["surface"], highlightthickness=1, highlightbackground=DT["border"], padx=15, pady=12)
         card.pack(fill="both", expand=True)
 
+        search_row = tk.Frame(card, bg=DT["surface"])
+        search_row.pack(fill="x", pady=(0, 8))
+        tk.Label(search_row, text="Search users:", font=("Segoe UI", 9, "bold"),
+                 fg=DT["text"], bg=DT["surface"]).pack(side="left")
+        search_entry = ttk.Entry(search_row, width=35)
+        search_entry.pack(side="left", padx=8)
+
         cols = ("user_id", "name", "email", "phone", "username", "status", "joined")
         tree = ttk.Treeview(card, columns=cols, show="headings", height=11)
         for c, h in [("user_id", "User ID"), ("name", "Full Name"), ("email", "Email"),
@@ -755,12 +772,18 @@ class AdminApp(tk.Tk):
         def load_users():
             for r in tree.get_children():
                 tree.delete(r)
-            conn = get_db_connection()
-            cur = conn.cursor()
-            cur.execute("SELECT user_id, full_name, email, phone_number, username, account_status, created_at FROM users ORDER BY user_id DESC;")
-            for row in cur.fetchall():
-                tree.insert("", "end", values=tuple(row))
-            conn.close()
+            users = sorted(read_collection("users"), key=lambda u: u.get("user_id", 0), reverse=True)
+            query = search_entry.get().strip().casefold()
+            for u in users:
+                if query and not any(
+                    query in str(u.get(key, "")).casefold()
+                    for key in ("full_name", "email", "phone_number", "username", "user_id")
+                ):
+                    continue
+                tree.insert("", "end", values=(
+                    u["user_id"], u["full_name"], u["email"], u["phone_number"],
+                    u["username"], u.get("account_status", "Active"), u.get("created_at", "")
+                ))
 
         def toggle_user():
             sel = tree.selection()
@@ -769,16 +792,44 @@ class AdminApp(tk.Tk):
                 return
             uid, stat = tree.item(sel[0])["values"][0], tree.item(sel[0])["values"][5]
             new_stat = "Suspended" if stat == "Active" else "Active"
-            conn = get_db_connection()
-            cur = conn.cursor()
-            cur.execute("UPDATE users SET account_status = ? WHERE user_id = ?;", (new_stat, uid))
-            conn.commit()
-            conn.close()
+            with storage_transaction() as tx:
+                for u in tx.get("users"):
+                    if u.get("user_id") == uid:
+                        u["account_status"] = new_stat
+                        tx.mark_dirty("users")
+                        break
+                tx.commit()
+            log_activity("Admin", self.current_admin["admin_id"],
+                         "User status changed", f"User #{uid}: {new_stat}")
             load_users()
+
+        def view_user_history():
+            selected = tree.selection()
+            if not selected:
+                messagebox.showwarning("Select user", "Select a user to view their booking history.")
+                return
+            user_id = tree.item(selected[0])["values"][0]
+            history = [
+                booking for booking in read_collection("bookings")
+                if booking.get("user_id") == user_id
+            ]
+            history.sort(key=lambda booking: booking.get("booking_id", 0), reverse=True)
+            if not history:
+                messagebox.showinfo("Booking history", f"User #{user_id} has no bookings.")
+                return
+            details = "\n".join(
+                f"#{booking['booking_id']} | {booking.get('booking_date', '')} "
+                f"{booking.get('start_time', '')}-{booking.get('end_time', '')} "
+                f"| {booking.get('booking_status', '')}"
+                for booking in history[:30]
+            )
+            messagebox.showinfo("User Booking History", details)
 
         btn_row = tk.Frame(card, bg=DT["surface"])
         btn_row.pack(fill="x", pady=(12, 0))
         self._dark_btn(btn_row, "⇄ Toggle Active / Suspended", toggle_user, color=DT["btn_warning"])
+        self._dark_btn(btn_row, "Booking History", view_user_history, color=DT["btn_primary"])
+        self._dark_btn(search_row, "Search", load_users, color=DT["btn_primary"])
         load_users()
 
     # =========================================================================
@@ -804,15 +855,14 @@ class AdminApp(tk.Tk):
         def load_vehicles():
             for r in tree.get_children():
                 tree.delete(r)
-            conn = get_db_connection()
-            cur = conn.cursor()
-            cur.execute(
-                """SELECT v.vehicle_id, v.registration_number, v.vehicle_type, v.model, v.colour, u.full_name, u.phone_number
-                   FROM vehicles v JOIN users u ON v.user_id = u.user_id ORDER BY v.vehicle_id DESC;"""
-            )
-            for row in cur.fetchall():
-                tree.insert("", "end", values=tuple(row))
-            conn.close()
+            users = {u["user_id"]: u for u in read_collection("users")}
+            vehs = sorted(read_collection("vehicles"), key=lambda v: v.get("vehicle_id", 0), reverse=True)
+            for v in vehs:
+                u = users.get(v.get("user_id"), {})
+                tree.insert("", "end", values=(
+                    v["vehicle_id"], v["registration_number"], v["vehicle_type"],
+                    v.get("model", ""), v.get("colour", ""), u.get("full_name", "-"), u.get("phone_number", "-")
+                ))
 
         btn_row = tk.Frame(card, bg=DT["surface"])
         btn_row.pack(fill="x", pady=(12, 0))
@@ -842,21 +892,21 @@ class AdminApp(tk.Tk):
         def load_all_bookings():
             for r in tree.get_children():
                 tree.delete(r)
-            conn = get_db_connection()
-            cur = conn.cursor()
-            cur.execute(
-                """SELECT b.booking_id, u.full_name, v.registration_number, pf.name, ps.slot_number,
-                          b.booking_date, (b.start_time || '-' || b.end_time), b.booking_status
-                   FROM bookings b
-                   JOIN users u ON b.user_id = u.user_id
-                   JOIN vehicles v ON b.vehicle_id = v.vehicle_id
-                   JOIN parking_slots ps ON b.slot_id = ps.slot_id
-                   JOIN parking_facilities pf ON ps.facility_id = pf.facility_id
-                   ORDER BY b.booking_id DESC;"""
-            )
-            for row in cur.fetchall():
-                tree.insert("", "end", values=tuple(row))
-            conn.close()
+            users = {u["user_id"]: u for u in read_collection("users")}
+            vehs = {v["vehicle_id"]: v for v in read_collection("vehicles")}
+            slots = {s["slot_id"]: s for s in read_collection("parking_slots")}
+            facs = {f["facility_id"]: f for f in read_collection("facilities")}
+            bookings = sorted(read_collection("bookings"), key=lambda b: b.get("booking_id", 0), reverse=True)
+            for b in bookings:
+                u = users.get(b.get("user_id"), {})
+                v = vehs.get(b.get("vehicle_id"), {})
+                sl = slots.get(b.get("slot_id"), {})
+                fac = facs.get(sl.get("facility_id"), {})
+                tree.insert("", "end", values=(
+                    b["booking_id"], u.get("full_name", "-"), v.get("registration_number", "-"),
+                    fac.get("name", "-"), sl.get("slot_number", "-"), b["booking_date"],
+                    f"{b['start_time']}-{b['end_time']}", b["booking_status"]
+                ))
 
         def admin_cancel():
             sel = tree.selection()
@@ -864,16 +914,11 @@ class AdminApp(tk.Tk):
                 messagebox.showwarning("Select", "Select a booking to cancel.")
                 return
             b_id = tree.item(sel[0])["values"][0]
-            conn = get_db_connection()
-            cur = conn.cursor()
-            cur.execute("SELECT slot_id FROM bookings WHERE booking_id = ?;", (b_id,))
-            s_id = cur.fetchone()[0]
-            cur.execute("UPDATE bookings SET booking_status = 'Cancelled', cancellation_reason = 'Cancelled by Administrator' WHERE booking_id = ?;", (b_id,))
-            cur.execute("UPDATE parking_slots SET current_status = 'Available' WHERE slot_id = ?;", (s_id,))
-            conn.commit()
-            conn.close()
-            process_waitlist_for_slot(s_id)
-            messagebox.showinfo("Cancelled", f"Booking #{b_id} cancelled.")
+            ok, msg, _ = cancel_booking_atomic(b_id, reason="Cancelled by Administrator")
+            if ok:
+                messagebox.showinfo("Cancelled", msg)
+            else:
+                messagebox.showerror("Error", msg)
             load_all_bookings()
 
         btn_row = tk.Frame(card, bg=DT["surface"])
@@ -908,22 +953,21 @@ class AdminApp(tk.Tk):
         def load_payments():
             for r in tree.get_children():
                 tree.delete(r)
-            conn = get_db_connection()
-            cur = conn.cursor()
-            cur.execute(
-                """SELECT fp.payment_id, fp.session_id, u.full_name, v.registration_number,
-                          fp.duration_hours, fp.rate_applied, COALESCE(fp.overstay_charge, 0.0),
-                          fp.amount, fp.method, fp.payment_status, fp.paid_at
-                   FROM fees_payments fp
-                   JOIN parking_sessions ps ON fp.session_id = ps.session_id
-                   JOIN bookings b ON ps.booking_id = b.booking_id
-                   JOIN users u ON b.user_id = u.user_id
-                   JOIN vehicles v ON b.vehicle_id = v.vehicle_id
-                   ORDER BY fp.payment_id DESC;"""
-            )
-            for row in cur.fetchall():
-                tree.insert("", "end", values=tuple(row))
-            conn.close()
+            sessions = {s["session_id"]: s for s in read_collection("sessions")}
+            bookings = {b["booking_id"]: b for b in read_collection("bookings")}
+            users = {u["user_id"]: u for u in read_collection("users")}
+            vehs = {v["vehicle_id"]: v for v in read_collection("vehicles")}
+            payments = sorted(read_collection("payments"), key=lambda p: p.get("payment_id", 0), reverse=True)
+            for p in payments:
+                sess = sessions.get(p.get("session_id"), {})
+                b = bookings.get(sess.get("booking_id"), {})
+                u = users.get(b.get("user_id"), {})
+                v = vehs.get(b.get("vehicle_id"), {})
+                tree.insert("", "end", values=(
+                    p["payment_id"], p["session_id"], u.get("full_name", "-"), v.get("registration_number", "-"),
+                    p["duration_hours"], p["rate_applied"], float(p.get("overstay_charge") or 0.0),
+                    p["amount"], p.get("method", "Cash"), p.get("payment_status", "Paid"), p.get("paid_at", "")
+                ))
 
         btn_row = tk.Frame(card, bg=DT["surface"])
         btn_row.pack(fill="x", pady=(12, 0))
@@ -965,28 +1009,28 @@ class AdminApp(tk.Tk):
             for r in tree.get_children():
                 tree.delete(r)
             stat = combo_stat.get()
-            q = """
-                SELECT b.booking_id, b.booking_date, u.full_name, v.registration_number,
-                       pf.name, ps.slot_number, b.booking_status, COALESCE(fp.amount, 0.0)
-                FROM bookings b
-                JOIN users u ON b.user_id = u.user_id
-                JOIN vehicles v ON b.vehicle_id = v.vehicle_id
-                JOIN parking_slots ps ON b.slot_id = ps.slot_id
-                JOIN parking_facilities pf ON ps.facility_id = pf.facility_id
-                LEFT JOIN parking_sessions sess ON b.booking_id = sess.booking_id
-                LEFT JOIN fees_payments fp ON sess.session_id = fp.session_id
-            """
-            params = []
-            if stat != "All":
-                q += " WHERE b.booking_status = ?"
-                params.append(stat)
-            q += " ORDER BY b.booking_id DESC;"
-            conn = get_db_connection()
-            cur = conn.cursor()
-            cur.execute(q, params)
-            for r in cur.fetchall():
-                tree.insert("", "end", values=tuple(r))
-            conn.close()
+            users = {u["user_id"]: u for u in read_collection("users")}
+            vehs = {v["vehicle_id"]: v for v in read_collection("vehicles")}
+            slots = {s["slot_id"]: s for s in read_collection("parking_slots")}
+            facs = {f["facility_id"]: f for f in read_collection("facilities")}
+            sessions = read_collection("sessions")
+            payments = read_collection("payments")
+
+            bookings = sorted(read_collection("bookings"), key=lambda b: b.get("booking_id", 0), reverse=True)
+            for b in bookings:
+                if stat != "All" and b.get("booking_status") != stat:
+                    continue
+                u = users.get(b.get("user_id"), {})
+                v = vehs.get(b.get("vehicle_id"), {})
+                sl = slots.get(b.get("slot_id"), {})
+                fac = facs.get(sl.get("facility_id"), {})
+                b_sess = [s for s in sessions if s.get("booking_id") == b["booking_id"]]
+                sess = max(b_sess, key=lambda x: x.get("session_id", 0)) if b_sess else None
+                fp = next((p for p in reversed(payments) if sess and p.get("session_id") == sess.get("session_id")), None)
+                tree.insert("", "end", values=(
+                    b["booking_id"], b["booking_date"], u.get("full_name", "-"), v.get("registration_number", "-"),
+                    fac.get("name", "-"), sl.get("slot_number", "-"), b["booking_status"], float((fp or {}).get("amount") or 0.0)
+                ))
 
         def export_csv():
             file_path = filedialog.asksaveasfilename(defaultextension=".csv", filetypes=[("CSV Files", "*.csv")],
@@ -1035,11 +1079,7 @@ class AdminApp(tk.Tk):
         tk.Label(card, text="⚙️  System, Security & Email Configurations", font=("Segoe UI", 13, "bold"),
                  fg=DT["text"], bg=DT["surface"]).grid(row=0, column=0, columnspan=4, pady=(0, 16))
 
-        conn = get_db_connection()
-        cur = conn.cursor()
-        cur.execute("SELECT setting_key, setting_value FROM admin_settings;")
-        settings = dict(cur.fetchall())
-        conn.close()
+        settings = read_collection("settings")
 
         fields = [
             ("Overstay Grace Period (Mins):", "overstay_grace_period_mins", "15", False),
@@ -1067,22 +1107,221 @@ class AdminApp(tk.Tk):
             entries[key] = ent
 
         def save_settings():
-            conn = get_db_connection()
-            cur = conn.cursor()
-            for key, ent in entries.items():
-                cur.execute(
-                    """INSERT INTO admin_settings (setting_key, setting_value, updated_at)
-                       VALUES (?, ?, CURRENT_TIMESTAMP)
-                       ON CONFLICT(setting_key) DO UPDATE SET setting_value = excluded.setting_value, updated_at = CURRENT_TIMESTAMP;""",
-                    (key, ent.get().strip())
-                )
-            conn.commit()
-            conn.close()
+            set_settings({key: ent.get().strip() for key, ent in entries.items()})
             messagebox.showinfo("Saved", "System settings updated successfully!")
 
         btn_row = tk.Frame(card, bg=DT["surface"])
         btn_row.grid(row=8, column=0, columnspan=4, pady=(20, 0))
         self._dark_btn(btn_row, "💾 Save All Configurations", save_settings, color=DT["btn_primary"])
+
+    def show_owner_verification(self):
+        content = self._nav_shell("owners")
+        DT = self.DT
+        main_area = tk.Frame(content, bg=DT["bg"], padx=20, pady=15)
+        main_area.pack(fill="both", expand=True)
+        card = tk.Frame(main_area, bg=DT["surface"], highlightthickness=1,
+                        highlightbackground=DT["border"], padx=15, pady=12)
+        card.pack(fill="both", expand=True)
+        columns = ("id", "name", "email", "phone", "username", "status", "created")
+        tree = ttk.Treeview(card, columns=columns, show="headings", height=12)
+        for col, title, width in [
+            ("id", "Owner ID", 65), ("name", "Name", 160), ("email", "Email", 190),
+            ("phone", "Phone", 110), ("username", "Username", 100),
+            ("status", "Approval", 110), ("created", "Registered", 150),
+        ]:
+            tree.heading(col, text=title)
+            tree.column(col, width=width, anchor="w" if col in ("name", "email") else "center")
+        tree.pack(fill="both", expand=True)
+
+        def load():
+            tree.delete(*tree.get_children())
+            for owner in sorted(read_collection("owners"), key=lambda row: row.get("owner_id", 0), reverse=True):
+                tree.insert("", "end", values=(
+                    owner["owner_id"], owner.get("full_name", ""), owner.get("email", ""),
+                    owner.get("phone_number", ""), owner.get("username", ""),
+                    owner.get("approval_status", "Approved" if owner.get("account_status") == "Active" else "Pending"),
+                    owner.get("created_at", ""),
+                ))
+
+        def decide(approved):
+            selected = tree.selection()
+            if not selected:
+                messagebox.showwarning("Select owner", "Select an owner registration first.")
+                return
+            owner_id = tree.item(selected[0])["values"][0]
+            with storage_transaction() as tx:
+                owner = next((row for row in tx.get("owners") if row.get("owner_id") == owner_id), None)
+                if not owner:
+                    messagebox.showerror("Owner missing", "The selected owner no longer exists.")
+                    return
+                owner["account_status"] = "Active" if approved else "Suspended"
+                owner["approval_status"] = "Approved" if approved else "Rejected"
+                tx.mark_dirty("owners")
+                tx.commit()
+            log_activity("Admin", self.current_admin["admin_id"],
+                         "Owner approved" if approved else "Owner rejected", f"Owner #{owner_id}")
+            load()
+
+        buttons = tk.Frame(card, bg=DT["surface"])
+        buttons.pack(fill="x", pady=(10, 0))
+        self._dark_btn(buttons, "Approve Owner", lambda: decide(True), color=DT["btn_success"])
+        self._dark_btn(buttons, "Reject Owner", lambda: decide(False), color=DT["btn_danger"])
+        self._dark_btn(buttons, "Refresh", load, color=DT["btn_neutral"])
+        load()
+
+    def show_facility_approvals(self):
+        content = self._nav_shell("facilities")
+        DT = self.DT
+        main_area = tk.Frame(content, bg=DT["bg"], padx=20, pady=15)
+        main_area.pack(fill="both", expand=True)
+        card = tk.Frame(main_area, bg=DT["surface"], highlightthickness=1,
+                        highlightbackground=DT["border"], padx=15, pady=12)
+        card.pack(fill="both", expand=True)
+        columns = ("id", "name", "location", "owner", "contact", "slots", "status")
+        tree = ttk.Treeview(card, columns=columns, show="headings", height=12)
+        for col, title, width in [
+            ("id", "ID", 55), ("name", "Facility", 180), ("location", "Location", 190),
+            ("owner", "Owner", 135), ("contact", "Contact", 110), ("slots", "Slots", 65),
+            ("status", "Approval", 100),
+        ]:
+            tree.heading(col, text=title)
+            tree.column(col, width=width, anchor="w" if col in ("name", "location", "owner") else "center")
+        tree.pack(fill="both", expand=True)
+
+        def load():
+            tree.delete(*tree.get_children())
+            owners = {o["owner_id"]: o.get("full_name", "-") for o in read_collection("owners")}
+            for facility in sorted(read_collection("facilities"), key=lambda row: row.get("facility_id", 0), reverse=True):
+                tree.insert("", "end", values=(
+                    facility["facility_id"], facility.get("name", ""), facility.get("location", ""),
+                    owners.get(facility.get("owner_id"), "-"), facility.get("contact_number", ""),
+                    facility.get("total_slots", 0), facility.get("approval_status", "Approved"),
+                ))
+
+        def decide(approved):
+            selected = tree.selection()
+            if not selected:
+                messagebox.showwarning("Select facility", "Select a parking location first.")
+                return
+            facility_id = tree.item(selected[0])["values"][0]
+            with storage_transaction() as tx:
+                facility = next(
+                    (row for row in tx.get("facilities") if row.get("facility_id") == facility_id),
+                    None,
+                )
+                if not facility:
+                    messagebox.showerror("Facility missing", "The selected facility no longer exists.")
+                    return
+                facility["approval_status"] = "Approved" if approved else "Rejected"
+                tx.mark_dirty("facilities")
+                tx.commit()
+            log_activity("Admin", self.current_admin["admin_id"],
+                         "Facility approved" if approved else "Facility rejected",
+                         f"Facility #{facility_id}")
+            load()
+
+        buttons = tk.Frame(card, bg=DT["surface"])
+        buttons.pack(fill="x", pady=(10, 0))
+        self._dark_btn(buttons, "Approve Parking", lambda: decide(True), color=DT["btn_success"])
+        self._dark_btn(buttons, "Reject Parking", lambda: decide(False), color=DT["btn_danger"])
+        self._dark_btn(buttons, "Refresh", load, color=DT["btn_neutral"])
+        load()
+
+    def show_complaint_management(self):
+        content = self._nav_shell("complaints")
+        DT = self.DT
+        main_area = tk.Frame(content, bg=DT["bg"], padx=20, pady=15)
+        main_area.pack(fill="both", expand=True)
+        card = tk.Frame(main_area, bg=DT["surface"], highlightthickness=1,
+                        highlightbackground=DT["border"], padx=15, pady=12)
+        card.pack(fill="both", expand=True)
+        columns = ("id", "user", "booking", "subject", "message", "status")
+        tree = ttk.Treeview(card, columns=columns, show="headings", height=9)
+        for col, title, width in [
+            ("id", "ID", 50), ("user", "User", 120), ("booking", "Booking", 70),
+            ("subject", "Subject", 160), ("message", "Details", 350), ("status", "Status", 100),
+        ]:
+            tree.heading(col, text=title)
+            tree.column(col, width=width, anchor="center" if col in ("id", "booking", "status") else "w")
+        tree.pack(fill="both", expand=True)
+
+        controls = tk.Frame(card, bg=DT["surface"])
+        controls.pack(fill="x", pady=(10, 0))
+        status = ttk.Combobox(controls, values=["Open", "In Progress", "Resolved", "Rejected"],
+                              state="readonly", width=16)
+        status.current(1)
+        status.pack(side="left", padx=(0, 8))
+        response = ttk.Entry(controls, width=65)
+        response.pack(side="left", padx=(0, 8))
+
+        def load():
+            tree.delete(*tree.get_children())
+            users = {u["user_id"]: u.get("full_name", "-") for u in read_collection("users")}
+            complaints = sorted(
+                read_collection("complaints"),
+                key=lambda row: row.get("complaint_id", 0),
+                reverse=True,
+            )
+            for complaint in complaints:
+                tree.insert("", "end", values=(
+                    complaint["complaint_id"], users.get(complaint.get("user_id"), "-"),
+                    complaint.get("booking_id") or "-", complaint.get("subject", ""),
+                    complaint.get("message", ""), complaint.get("status", "Open"),
+                ))
+
+        def update():
+            selected = tree.selection()
+            if not selected:
+                messagebox.showwarning("Select complaint", "Select a complaint to update.")
+                return
+            complaint_id = tree.item(selected[0])["values"][0]
+            try:
+                update_complaint(complaint_id, status.get(), response.get())
+            except ValueError as exc:
+                messagebox.showerror("Update failed", str(exc))
+                return
+            log_activity("Admin", self.current_admin["admin_id"], "Complaint updated",
+                         f"Complaint #{complaint_id}: {status.get()}")
+            response.delete(0, tk.END)
+            load()
+
+        self._dark_btn(controls, "Update Complaint", update, color=DT["btn_success"])
+        self._dark_btn(controls, "Refresh", load, color=DT["btn_neutral"])
+        load()
+
+    def show_activity_logs(self):
+        content = self._nav_shell("activity")
+        DT = self.DT
+        main_area = tk.Frame(content, bg=DT["bg"], padx=20, pady=15)
+        main_area.pack(fill="both", expand=True)
+        card = tk.Frame(main_area, bg=DT["surface"], highlightthickness=1,
+                        highlightbackground=DT["border"], padx=15, pady=12)
+        card.pack(fill="both", expand=True)
+        columns = ("id", "time", "role", "actor", "action", "details")
+        tree = ttk.Treeview(card, columns=columns, show="headings", height=14)
+        for col, title, width in [
+            ("id", "ID", 55), ("time", "Time", 150), ("role", "Role", 85),
+            ("actor", "Actor ID", 75), ("action", "Action", 170), ("details", "Details", 360),
+        ]:
+            tree.heading(col, text=title)
+            tree.column(col, width=width, anchor="center" if col in ("id", "role", "actor") else "w")
+        tree.pack(fill="both", expand=True)
+
+        def load():
+            tree.delete(*tree.get_children())
+            logs = sorted(
+                read_collection("activity_logs"),
+                key=lambda row: row.get("activity_id", 0),
+                reverse=True,
+            )
+            for event in logs[:500]:
+                tree.insert("", "end", values=(
+                    event.get("activity_id"), event.get("created_at"), event.get("role"),
+                    event.get("actor_id"), event.get("action"), event.get("details", ""),
+                ))
+
+        self._dark_btn(card, "Refresh Activity", load, color=DT["btn_primary"])
+        load()
 
 
 if __name__ == "__main__":

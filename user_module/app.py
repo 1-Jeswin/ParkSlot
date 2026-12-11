@@ -1,10 +1,12 @@
 import tkinter as tk
-from tkinter import ttk, messagebox, filedialog
-import datetime
+from tkinter import ttk, messagebox, filedialog, simpledialog
+import os
+import math
 import shutil
+import datetime
 import customtkinter as ctk
 from shared.config import COLORS, FONTS
-from shared.database import get_db_connection, init_db, get_setting
+from shared.storage import init_storage, read_collection, storage_transaction, next_id, now_str, get_setting
 from shared.security import (
     hash_password, verify_password, upgrade_legacy_password_if_needed,
     validate_email, validate_phone, validate_password_strength, validate_vehicle_plate,
@@ -18,10 +20,16 @@ from shared.qr_service import generate_booking_qr
 from shared.billing_service import generate_pdf_receipt
 from shared.notification_service import create_notification, get_unread_count
 from shared.parking_service import (
-    release_expired_reservations, detect_and_log_overstays,
-    recommend_smart_slots, join_waitlist, process_waitlist_for_slot,
+    create_booking_atomic, cancel_booking_atomic, get_rate_for_slot, get_booking_rate,
+    extend_booking_atomic, release_expired_reservations, detect_and_log_overstays,
+    recommend_smart_slots, slot_available_for_window, join_waitlist, process_waitlist_for_slot,
+    schedule_parking_automation, predict_facility_availability,
 )
 from shared.map_widget import ParkingMapFrame
+from shared.community_service import (
+    get_favorites, get_facility_rating, set_favorite, submit_complaint, submit_review,
+)
+from shared.activity_logger import append_activity, log_activity
 
 
 class UserApp(tk.Tk):
@@ -42,7 +50,8 @@ class UserApp(tk.Tk):
             timeout_mins = 15
         self.inactivity = InactivityManager(self, timeout_mins, self._on_inactivity_logout)
 
-        init_db()
+        init_storage()
+        schedule_parking_automation(self)
         self.show_welcome()
 
     def clear_container(self):
@@ -51,6 +60,7 @@ class UserApp(tk.Tk):
 
     def _on_inactivity_logout(self):
         if self.current_user:
+            log_activity("User", self.current_user["user_id"], "Session expired")
             self.current_user = None
             messagebox.showwarning("Session Expired", "You have been logged out due to inactivity.")
             self.show_login()
@@ -64,7 +74,10 @@ class UserApp(tk.Tk):
             ("find",      "🅿️ Find Parking", self.show_available_slots),
             ("map",       "🗺️ Parking Map", self.show_parking_map),
             ("bookings",  "📅 My Bookings", self.show_my_bookings),
+            ("qrcodes",   "🎟 My QR Codes", self.show_my_qr_codes),
+            ("favorites", "⭐ Favorites", self.show_favorites),
             ("waitlist",  "⏳ Waiting List", self.show_waitlist),
+            ("complaints", "📝 Feedback & Complaints", self.show_feedback),
             ("fees",      "💳 Fee & Receipts", self.show_fee_details),
             ("vehicles",  "🚗 My Vehicles", self.show_vehicles),
             ("notifs",    notif_lbl, self.show_notifications),
@@ -188,25 +201,29 @@ class UserApp(tk.Tk):
             messagebox.showerror("Error", "Passwords do not match.")
             return
 
-        conn = get_db_connection()
-        cur = conn.cursor()
         try:
-            cur.execute("SELECT user_id FROM users WHERE username = ? OR email = ?;", (username, email))
-            if cur.fetchone():
-                messagebox.showerror("Error", "Username or email is already registered.")
-                return
-            cur.execute(
-                """INSERT INTO users (full_name, email, phone_number, username, password_hash, account_status)
-                   VALUES (?, ?, ?, ?, ?, 'Active');""",
-                (name, email, phone, username, hash_password(pwd))
-            )
-            uid = cur.lastrowid
-            conn.commit()
+            with storage_transaction() as tx:
+                users = tx.get("users")
+                if any(u.get("username", "").lower() == username.lower() or u.get("email", "").lower() == email.lower() for u in users):
+                    messagebox.showerror("Error", "Username or email is already registered.")
+                    return
+                uid = next_id(users, "user_id")
+                users.append({
+                    "user_id": uid,
+                    "full_name": name,
+                    "email": email,
+                    "phone_number": phone,
+                    "username": username,
+                    "password_hash": hash_password(pwd),
+                    "account_status": "Active",
+                    "created_at": now_str(),
+                })
+                tx.mark_dirty("users")
+                append_activity(tx, "User", uid, "Account registered")
+                tx.commit()
         except Exception as e:
-            messagebox.showerror("Database Error", str(e))
+            messagebox.showerror("Storage Error", str(e))
             return
-        finally:
-            conn.close()
 
         create_notification("User", uid, "Welcome to ParkSlot!",
                             "Your driver account is active. Add a vehicle and book your first slot!",
@@ -267,41 +284,35 @@ class UserApp(tk.Tk):
             messagebox.showwarning("Validation Error", "Please provide both username and password.")
             return
 
-        conn = get_db_connection()
-        try:
-            locked, lock_msg = check_login_lockout(conn, "User", user_input)
-            if locked:
-                messagebox.showerror("Account Locked", lock_msg)
-                return
+        locked, lock_msg = check_login_lockout("User", user_input)
+        if locked:
+            messagebox.showerror("Account Locked", lock_msg)
+            return
 
-            cur = conn.cursor()
-            cur.execute(
-                """SELECT user_id, full_name, email, phone_number, username, password_hash, account_status
-                   FROM users WHERE username = ? OR email = ?;""",
-                (user_input, user_input)
-            )
-            row = cur.fetchone()
+        users = read_collection("users")
+        row = next(
+            (u for u in users if u.get("username") == user_input or u.get("email") == user_input),
+            None
+        )
 
-            if not row or not verify_password(pwd, row["password_hash"]):
-                try:
-                    max_att = int(get_setting("max_login_attempts", "5") or 5)
-                    lock_m = int(get_setting("lockout_minutes", "5") or 5)
-                except ValueError:
-                    max_att, lock_m = 5, 5
-                msg = record_failed_login(conn, "User", user_input, max_att, lock_m)
-                messagebox.showerror("Error", msg)
-                return
+        if not row or not verify_password(pwd, row.get("password_hash", "")):
+            try:
+                max_att = int(get_setting("max_login_attempts", "5") or 5)
+                lock_m = int(get_setting("lockout_minutes", "5") or 5)
+            except ValueError:
+                max_att, lock_m = 5, 5
+            messagebox.showerror("Error", record_failed_login("User", user_input, max_att, lock_m))
+            return
 
-            if row["account_status"] != "Active":
-                messagebox.showerror("Account Suspended",
-                                     f"Your account status is: {row['account_status']}. Contact Admin.")
-                return
+        if row.get("account_status") != "Active":
+            messagebox.showerror("Account Suspended",
+                                 f"Your account status is: {row.get('account_status')}. Contact Admin.")
+            return
 
-            clear_login_attempts(conn, "User", user_input)
-            upgrade_legacy_password_if_needed(conn, "users", "user_id", row["user_id"], pwd, row["password_hash"])
-            self.current_user = dict(row)
-        finally:
-            conn.close()
+        clear_login_attempts("User", user_input)
+        upgrade_legacy_password_if_needed("users", "user_id", row["user_id"], pwd, row["password_hash"])
+        self.current_user = dict(row)
+        log_activity("User", row["user_id"], "Login")
 
         self.inactivity.start()
         self.show_dashboard()
@@ -351,11 +362,8 @@ class UserApp(tk.Tk):
             if not em:
                 messagebox.showwarning("Validation Error", "Please enter your registered email address.")
                 return
-            conn = get_db_connection()
-            cur = conn.cursor()
-            cur.execute("SELECT user_id FROM users WHERE email = ?;", (em,))
-            row = cur.fetchone()
-            conn.close()
+            users = read_collection("users")
+            row = next((u for u in users if u.get("email") == em), None)
             if not row:
                 verify_status.config(text="✗ Email not found in our records.", fg=COLORS["danger"])
                 self._fp_verified_email = None
@@ -378,12 +386,14 @@ class UserApp(tk.Tk):
             if np != cp:
                 messagebox.showerror("Error", "Passwords do not match.")
                 return
-            conn = get_db_connection()
-            cur = conn.cursor()
-            cur.execute("UPDATE users SET password_hash = ? WHERE email = ?;",
-                        (hash_password(np), self._fp_verified_email))
-            conn.commit()
-            conn.close()
+            with storage_transaction() as tx:
+                users = tx.get("users")
+                for u in users:
+                    if u.get("email") == self._fp_verified_email:
+                        u["password_hash"] = hash_password(np)
+                        tx.mark_dirty("users")
+                        break
+                tx.commit()
             messagebox.showinfo("Success", "Password updated successfully! Please login.")
             self.show_login()
 
@@ -405,20 +415,13 @@ class UserApp(tk.Tk):
         main_area = tk.Frame(content, bg=COLORS["bg_main"], padx=22, pady=18)
         main_area.pack(fill="both", expand=True)
 
-        conn = get_db_connection()
-        cur = conn.cursor()
         uid = self.current_user["user_id"]
-        cur.execute("SELECT COUNT(*) FROM vehicles WHERE user_id = ?;", (uid,))
-        reg_vehicles = cur.fetchone()[0]
-        cur.execute("SELECT COUNT(*) FROM parking_slots WHERE current_status = 'Available';")
-        avail_slots = cur.fetchone()[0]
-        cur.execute("SELECT COUNT(*) FROM bookings WHERE user_id = ?;", (uid,))
-        total_bookings = cur.fetchone()[0]
-        cur.execute("SELECT COUNT(*) FROM bookings WHERE user_id = ? AND booking_status IN ('Confirmed', 'Checked-in');", (uid,))
-        active_bookings = cur.fetchone()[0]
-        cur.execute("SELECT COUNT(*) FROM waitlist WHERE user_id = ? AND queue_status IN ('Waiting', 'Notified');", (uid,))
-        wl_count = cur.fetchone()[0]
-        conn.close()
+        reg_vehicles = sum(1 for v in read_collection("vehicles") if v.get("user_id") == uid)
+        avail_slots = sum(1 for s in read_collection("parking_slots") if s.get("current_status") == "Available")
+        user_bookings = [b for b in read_collection("bookings") if b.get("user_id") == uid]
+        total_bookings = len(user_bookings)
+        active_bookings = sum(1 for b in user_bookings if b.get("booking_status") in ("Confirmed", "Checked-in"))
+        wl_count = sum(1 for w in read_collection("waitlist") if w.get("user_id") == uid and w.get("queue_status") in ("Waiting", "Notified"))
 
         stats_frame = tk.Frame(main_area, bg=COLORS["bg_main"])
         stats_frame.pack(fill="x", pady=(0, 16))
@@ -435,7 +438,6 @@ class UserApp(tk.Tk):
             tk.Label(box, text=title, font=FONTS["small"], bg=COLORS["bg_card"], fg=COLORS["text_muted"]).pack()
             tk.Label(box, text=str(val), font=FONTS["stat_num"], bg=COLORS["bg_card"], fg=color).pack()
 
-        # Smart Recommendations Strip
         rec_card = tk.Frame(main_area, bg=COLORS["bg_card"], bd=1, relief="solid", padx=18, pady=14)
         rec_card.pack(fill="x", pady=(0, 16))
         tk.Label(rec_card, text="✨ Smart Parking Recommendations (Best Available Slots Right Now)",
@@ -464,7 +466,6 @@ class UserApp(tk.Tk):
             tk.Label(rec_card, text="All slots are currently full. You can join the Waiting List from Find Parking.",
                      font=FONTS["body"], bg=COLORS["bg_card"], fg=COLORS["warning"]).pack(anchor="w")
 
-        # Quick Actions
         menu_frame = tk.Frame(main_area, bg=COLORS["bg_card"], bd=1, relief="solid", padx=20, pady=16)
         menu_frame.pack(fill="both", expand=True)
         tk.Label(menu_frame, text="Quick Actions", font=FONTS["subtitle"],
@@ -476,6 +477,7 @@ class UserApp(tk.Tk):
             ("🅿️ Find Parking", "Search & filter live slots", self.show_available_slots),
             ("🗺️ Live Parking Map", "Visual bay availability grid", self.show_parking_map),
             ("📅 My Bookings & QR", "View QR passes & cancel", self.show_my_bookings),
+            ("🎟 My QR Codes", "Live entry and exit status", self.show_my_qr_codes),
             ("💳 Fee & PDF Receipts", "Download official PDF receipts", self.show_fee_details),
             ("🚗 My Vehicles", "Add or update vehicles", self.show_vehicles),
             ("⏳ Waiting List", "Join or manage slot queue", self.show_waitlist),
@@ -490,6 +492,7 @@ class UserApp(tk.Tk):
     def logout(self):
         if messagebox.askyesno("Logout", "Are you sure you want to log out?"):
             self.inactivity.stop()
+            log_activity("User", self.current_user["user_id"], "Logout")
             self.current_user = None
             self.show_welcome()
 
@@ -539,12 +542,16 @@ class UserApp(tk.Tk):
             if not fn or not validate_email(em) or not validate_phone(ph):
                 messagebox.showwarning("Validation Error", "Valid Full Name, Email, and Phone are required.")
                 return
-            conn = get_db_connection()
-            cur = conn.cursor()
-            cur.execute("UPDATE users SET full_name = ?, email = ?, phone_number = ? WHERE user_id = ?;",
-                        (fn, em, ph, self.current_user["user_id"]))
-            conn.commit()
-            conn.close()
+            with storage_transaction() as tx:
+                users = tx.get("users")
+                for u in users:
+                    if u.get("user_id") == self.current_user["user_id"]:
+                        u["full_name"] = fn
+                        u["email"] = em
+                        u["phone_number"] = ph
+                        tx.mark_dirty("users")
+                        break
+                tx.commit()
             self.current_user["full_name"] = fn
             self.current_user["email"] = em
             self.current_user["phone_number"] = ph
@@ -585,22 +592,18 @@ class UserApp(tk.Tk):
                 if not ok_p:
                     messagebox.showerror("Error", p_msg, parent=win)
                     return
-                conn = get_db_connection()
-                cur_c = conn.cursor()
-                cur_c.execute("SELECT password_hash FROM users WHERE user_id = ?;", (self.current_user["user_id"],))
-                r = cur_c.fetchone()
-                if not verify_password(cp, r["password_hash"]):
-                    conn.close()
-                    messagebox.showerror("Error", "Current password is incorrect.", parent=win)
-                    return
                 if np != cf:
-                    conn.close()
                     messagebox.showerror("Error", "New passwords do not match.", parent=win)
                     return
-                cur_c.execute("UPDATE users SET password_hash = ? WHERE user_id = ?;",
-                              (hash_password(np), self.current_user["user_id"]))
-                conn.commit()
-                conn.close()
+                with storage_transaction() as tx:
+                    users = tx.get("users")
+                    u = next((x for x in users if x.get("user_id") == self.current_user["user_id"]), None)
+                    if not u or not verify_password(cp, u.get("password_hash", "")):
+                        messagebox.showerror("Error", "Current password is incorrect.", parent=win)
+                        return
+                    u["password_hash"] = hash_password(np)
+                    tx.mark_dirty("users")
+                    tx.commit()
                 messagebox.showinfo("Success", "Password changed successfully!", parent=win)
                 win.destroy()
 
@@ -665,16 +668,13 @@ class UserApp(tk.Tk):
         def load_vehicles():
             for row in tree.get_children():
                 tree.delete(row)
-            conn = get_db_connection()
-            cur = conn.cursor()
-            cur.execute(
-                """SELECT vehicle_id, registration_number, vehicle_type, model, colour, created_at
-                   FROM vehicles WHERE user_id = ? ORDER BY vehicle_id DESC;""",
-                (self.current_user["user_id"],)
-            )
-            for r in cur.fetchall():
-                tree.insert("", "end", values=tuple(r))
-            conn.close()
+            vehs = [v for v in read_collection("vehicles") if v.get("user_id") == self.current_user["user_id"]]
+            vehs.sort(key=lambda v: v.get("vehicle_id", 0), reverse=True)
+            for r in vehs:
+                tree.insert("", "end", values=(
+                    r["vehicle_id"], r["registration_number"], r["vehicle_type"],
+                    r.get("model", ""), r.get("colour", ""), r.get("created_at", "")
+                ))
 
         def clear_form():
             entry_reg.delete(0, tk.END)
@@ -690,21 +690,28 @@ class UserApp(tk.Tk):
             if not validate_vehicle_plate(reg):
                 messagebox.showwarning("Validation Error", "Enter a valid Vehicle Registration Number (e.g. KL-01-AB-1234).")
                 return
-            conn = get_db_connection()
-            cur = conn.cursor()
             try:
-                cur.execute(
-                    "INSERT INTO vehicles (user_id, registration_number, vehicle_type, model, colour) VALUES (?, ?, ?, ?, ?);",
-                    (self.current_user["user_id"], reg, vtype, model, colour)
-                )
-                conn.commit()
+                with storage_transaction() as tx:
+                    vehs = tx.get("vehicles")
+                    if any(v.get("registration_number", "").upper() == reg for v in vehs):
+                        messagebox.showerror("Duplicate Vehicle", f"Vehicle {reg} is already registered.")
+                        return
+                    vehs.append({
+                        "vehicle_id": next_id(vehs, "vehicle_id"),
+                        "user_id": self.current_user["user_id"],
+                        "registration_number": reg,
+                        "vehicle_type": vtype,
+                        "model": model,
+                        "colour": colour,
+                        "created_at": now_str(),
+                    })
+                    tx.mark_dirty("vehicles")
+                    tx.commit()
                 messagebox.showinfo("Success", f"Vehicle {reg} registered successfully!")
                 clear_form()
                 load_vehicles()
             except Exception as e:
                 messagebox.showerror("Error", f"Failed to add vehicle: {e}")
-            finally:
-                conn.close()
 
         def update_vehicle():
             sel = tree.selection()
@@ -741,12 +748,16 @@ class UserApp(tk.Tk):
             upd_type.grid(row=2, column=1, pady=5)
 
             def _do_update():
-                conn = get_db_connection()
-                cur = conn.cursor()
-                cur.execute("UPDATE vehicles SET model = ?, colour = ?, vehicle_type = ? WHERE vehicle_id = ?;",
-                            (upd_model.get().strip(), upd_colour.get().strip(), upd_type.get(), v_id))
-                conn.commit()
-                conn.close()
+                with storage_transaction() as tx:
+                    vehs = tx.get("vehicles")
+                    for v in vehs:
+                        if v.get("vehicle_id") == v_id:
+                            v["model"] = upd_model.get().strip()
+                            v["colour"] = upd_colour.get().strip()
+                            v["vehicle_type"] = upd_type.get()
+                            tx.mark_dirty("vehicles")
+                            break
+                    tx.commit()
                 messagebox.showinfo("Success", f"Vehicle {v_reg} updated.", parent=win)
                 win.destroy()
                 load_vehicles()
@@ -760,17 +771,16 @@ class UserApp(tk.Tk):
                 return
             v_id, v_reg = tree.item(sel[0])["values"][0], tree.item(sel[0])["values"][1]
             if messagebox.askyesno("Confirm Delete", f"Delete vehicle {v_reg}?"):
-                conn = get_db_connection()
-                cur = conn.cursor()
-                try:
-                    cur.execute("DELETE FROM vehicles WHERE vehicle_id = ? AND user_id = ?;",
-                                (v_id, self.current_user["user_id"]))
-                    conn.commit()
-                    load_vehicles()
-                except Exception as e:
-                    messagebox.showerror("Cannot Delete", f"Vehicle has existing bookings: {e}")
-                finally:
-                    conn.close()
+                with storage_transaction() as tx:
+                    bookings = tx.get("bookings")
+                    if any(b.get("vehicle_id") == v_id and b.get("booking_status") in ("Confirmed", "Checked-in") for b in bookings):
+                        messagebox.showerror("Cannot Delete", "Vehicle has active or confirmed bookings.")
+                        return
+                    vehs = tx.get("vehicles")
+                    new_vehs = [v for v in vehs if not (v.get("vehicle_id") == v_id and v.get("user_id") == self.current_user["user_id"])]
+                    tx.set("vehicles", new_vehs)
+                    tx.commit()
+                load_vehicles()
 
         ctk.CTkButton(btn_box, text="+ Add Vehicle", width=130, command=add_vehicle).pack(side="left", padx=5)
         ctk.CTkButton(btn_box, text="Clear", width=90, fg_color="#D97706", command=clear_form).pack(side="left", padx=5)
@@ -808,57 +818,146 @@ class UserApp(tk.Tk):
         combo_vtype.current(0)
         combo_vtype.pack(side="left", padx=4)
 
+        tk.Label(filter_card, text="Max ₹/hr:", font=FONTS["body_bold"], bg=COLORS["bg_card"]).pack(side="left", padx=(8, 4))
+        entry_max_rate = ttk.Entry(filter_card, width=8)
+        entry_max_rate.pack(side="left", padx=4)
+        available_only = tk.BooleanVar(value=True)
+        ttk.Checkbutton(filter_card, text="Available only", variable=available_only).pack(side="left", padx=5)
+
+        window_row = tk.Frame(filter_card, bg=COLORS["bg_card"])
+        window_row.pack(fill="x", pady=(8, 0))
+        window_start = datetime.datetime.now() + datetime.timedelta(hours=1)
+        if window_start.date() != datetime.date.today() or window_start.hour >= 22:
+            window_start = datetime.datetime.combine(
+                datetime.date.today() + datetime.timedelta(days=1), datetime.time(8, 0)
+            )
+        window_end = window_start + datetime.timedelta(hours=2)
+        tk.Label(window_row, text="Date:", font=FONTS["body_bold"], bg=COLORS["bg_card"]).pack(side="left")
+        entry_search_date = ttk.Entry(window_row, width=12)
+        entry_search_date.insert(0, window_start.strftime("%Y-%m-%d"))
+        entry_search_date.pack(side="left", padx=4)
+        tk.Label(window_row, text="From:", font=FONTS["body_bold"], bg=COLORS["bg_card"]).pack(side="left", padx=(8, 0))
+        entry_search_start = ttk.Entry(window_row, width=7)
+        entry_search_start.insert(0, window_start.strftime("%H:%M"))
+        entry_search_start.pack(side="left", padx=4)
+        tk.Label(window_row, text="To:", font=FONTS["body_bold"], bg=COLORS["bg_card"]).pack(side="left", padx=(8, 0))
+        entry_search_end = ttk.Entry(window_row, width=7)
+        entry_search_end.insert(0, window_end.strftime("%H:%M"))
+        entry_search_end.pack(side="left", padx=4)
+
         table_card = tk.Frame(main_area, bg=COLORS["bg_card"], bd=1, relief="solid", padx=15, pady=12)
         table_card.pack(fill="both", expand=True)
 
-        cols = ("slot_id", "facility", "location", "slot_num", "v_type", "floor", "rate", "status")
+        cols = ("slot_id", "facility", "location", "slot_num", "v_type", "floor", "rate", "status", "rating", "forecast")
         tree = ttk.Treeview(table_card, columns=cols, show="headings", height=10)
         for c, h, w in [
             ("slot_id", "Slot ID", 55), ("facility", "Facility Name", 180),
             ("location", "Location", 150), ("slot_num", "Slot", 80),
             ("v_type", "Type", 70), ("floor", "Floor / Zone", 100),
             ("rate", "Rate/Hr (₹)", 85), ("status", "Status", 95),
+            ("rating", "Rating", 80), ("forecast", "Est. Free*", 90),
         ]:
             tree.heading(c, text=h)
             tree.column(c, width=w, anchor="center" if c not in ("facility", "location") else "w")
         tree.pack(fill="both", expand=True)
+        tk.Label(
+            table_card,
+            text="* Historical weekday-based estimate only; availability is checked again before booking.",
+            font=FONTS["small"], bg=COLORS["bg_card"], fg=COLORS["text_muted"],
+        ).pack(anchor="w", pady=(6, 0))
 
         def search_slots():
             for r in tree.get_children():
                 tree.delete(r)
-            loc_f = entry_loc.get().strip()
-            fac_f = entry_facility.get().strip()
+            loc_f = entry_loc.get().strip().lower()
+            fac_f = entry_facility.get().strip().lower()
             vt_f = combo_vtype.get()
 
-            query = """
-                SELECT ps.slot_id, pf.name, pf.location, ps.slot_number, ps.vehicle_type, ps.floor_zone,
-                       COALESCE(pr.rate_per_hour, 30.0) AS rate, ps.current_status
-                FROM parking_slots ps
-                JOIN parking_facilities pf ON ps.facility_id = pf.facility_id
-                LEFT JOIN parking_rates pr ON (ps.facility_id = pr.facility_id AND ps.vehicle_type = pr.vehicle_type)
-                WHERE ps.current_status != 'Inactive'
-            """
-            params = []
-            if loc_f:
-                query += " AND pf.location LIKE ?"
-                params.append(f"%{loc_f}%")
-            if fac_f:
-                query += " AND pf.name LIKE ?"
-                params.append(f"%{fac_f}%")
-            if vt_f != "All":
-                query += " AND ps.vehicle_type = ?"
-                params.append(vt_f)
-            query += " ORDER BY CASE ps.current_status WHEN 'Available' THEN 0 ELSE 1 END, pf.name, ps.slot_number;"
+            slots = read_collection("parking_slots")
+            facs = {f["facility_id"]: f for f in read_collection("facilities")}
+            rates = read_collection("rates")
+            pricing_rules = read_collection("pricing_rules")
+            try:
+                max_rate = float(entry_max_rate.get()) if entry_max_rate.get().strip() else None
+                if max_rate is not None and max_rate < 0:
+                    raise ValueError
+            except ValueError:
+                messagebox.showerror("Invalid filter", "Maximum hourly rate must be a non-negative number.")
+                return
+            booking_date = entry_search_date.get().strip()
+            start_time = entry_search_start.get().strip()
+            end_time = entry_search_end.get().strip()
+            try:
+                start_dt = datetime.datetime.strptime(f"{booking_date} {start_time}", "%Y-%m-%d %H:%M")
+                end_dt = datetime.datetime.strptime(f"{booking_date} {end_time}", "%Y-%m-%d %H:%M")
+                if end_dt <= start_dt or start_dt <= datetime.datetime.now():
+                    raise ValueError
+            except ValueError:
+                messagebox.showerror(
+                    "Invalid availability window",
+                    "Choose a future date and a valid time range using YYYY-MM-DD and HH:MM.",
+                )
+                return
 
-            conn = get_db_connection()
-            cur = conn.cursor()
-            cur.execute(query, params)
-            for row in cur.fetchall():
-                tree.insert("", "end", values=tuple(row))
-            conn.close()
+            reviews = read_collection("reviews")
+            rating_totals = {}
+            for review in reviews:
+                facility_id = review.get("facility_id")
+                total, count = rating_totals.get(facility_id, (0, 0))
+                rating_totals[facility_id] = (total + int(review.get("rating", 0)), count + 1)
+            forecasts = {}
+            rows = []
+            for ps in slots:
+                if ps.get("current_status") == "Inactive":
+                    continue
+                fac = facs.get(ps.get("facility_id"))
+                if not fac or fac.get("approval_status", "Approved") != "Approved":
+                    continue
+                if loc_f and loc_f not in fac.get("location", "").lower():
+                    continue
+                if fac_f and fac_f not in fac.get("name", "").lower():
+                    continue
+                if vt_f != "All" and ps.get("vehicle_type") != vt_f:
+                    continue
+                rate = get_booking_rate(
+                    rates, pricing_rules, fac["facility_id"], ps["vehicle_type"],
+                    booking_date, start_time,
+                )
+                if max_rate is not None and rate > max_rate:
+                    continue
+                can_book, _ = slot_available_for_window(
+                    ps["slot_id"], booking_date, start_time, end_time
+                )
+                if available_only.get() and not can_book:
+                    continue
+                if fac["facility_id"] not in forecasts:
+                    forecasts[fac["facility_id"]] = predict_facility_availability(
+                        fac["facility_id"], booking_date, start_time, end_time
+                    )
+                forecast = forecasts[fac["facility_id"]]
+                rating_sum, rating_count = rating_totals.get(fac["facility_id"], (0, 0))
+                rating = f"{rating_sum / rating_count:.1f} ({rating_count})" if rating_count else "—"
+                predicted = (
+                    f"~{forecast['estimated_available']}"
+                    if forecast["estimated_available"] is not None
+                    else "No history"
+                )
+                rows.append((
+                    ps["slot_id"], fac["name"], fac["location"], ps["slot_number"],
+                    ps["vehicle_type"], ps.get("floor_zone", "Ground"), rate,
+                    "Available" if can_book else ps["current_status"], rating, predicted
+                ))
+            rows.sort(key=lambda r: (0 if r[7] == "Available" else 1, r[1], r[3]))
+            for row in rows:
+                tree.insert("", "end", values=row)
 
         def smart_recommend():
-            recs = recommend_smart_slots(combo_vtype.get(), entry_loc.get().strip(), limit=1)
+            recs = recommend_smart_slots(
+                combo_vtype.get(), entry_loc.get().strip(), limit=1,
+                booking_date=entry_search_date.get().strip(),
+                start_time=entry_search_start.get().strip(),
+                end_time=entry_search_end.get().strip(),
+            )
             if not recs:
                 messagebox.showinfo("No Slots Available",
                                     "No available slots match right now. Click 'Join Waiting List' to be notified when one opens!")
@@ -876,7 +975,10 @@ class UserApp(tk.Tk):
                 self.show_booking({
                     "slot_id": r["slot_id"], "facility_name": r["facility_name"],
                     "location": r["location"], "slot_number": r["slot_number"],
-                    "vehicle_type": r["vehicle_type"], "rate": r["rate_per_hour"]
+                    "vehicle_type": r["vehicle_type"], "rate": r["rate_per_hour"],
+                    "booking_date": entry_search_date.get().strip(),
+                    "start_time": entry_search_start.get().strip(),
+                    "end_time": entry_search_end.get().strip(),
                 })
 
         def view_details():
@@ -900,7 +1002,10 @@ class UserApp(tk.Tk):
                 return
             self.show_booking({
                 "slot_id": item[0], "facility_name": item[1], "location": item[2],
-                "slot_number": item[3], "vehicle_type": item[4], "rate": item[6]
+                "slot_number": item[3], "vehicle_type": item[4], "rate": item[6],
+                "booking_date": entry_search_date.get().strip(),
+                "start_time": entry_search_start.get().strip(),
+                "end_time": entry_search_end.get().strip(),
             })
 
         ctk.CTkButton(filter_card, text="🔍 Search", width=95, height=30, command=search_slots).pack(side="left", padx=6)
@@ -908,6 +1013,7 @@ class UserApp(tk.Tk):
                       command=smart_recommend).pack(side="left", padx=4)
         ctk.CTkButton(filter_card, text="Reset", width=70, height=30, fg_color="#475569",
                       command=lambda: [entry_loc.delete(0, tk.END), entry_facility.delete(0, tk.END),
+                                       entry_max_rate.delete(0, tk.END), available_only.set(True),
                                        combo_vtype.current(0), search_slots()]).pack(side="left", padx=4)
 
         btn_row = tk.Frame(table_card, bg=COLORS["bg_card"])
@@ -917,8 +1023,27 @@ class UserApp(tk.Tk):
                       command=book_now).pack(side="left", padx=(0, 8))
         ctk.CTkButton(btn_row, text="⏳ Join Waiting List", width=145, fg_color="#D97706", hover_color="#B45309",
                       command=self.show_waitlist).pack(side="left")
+        ctk.CTkButton(btn_row, text="⭐ Save Facility", width=130, fg_color="#7C3AED",
+                      command=lambda: self._favorite_selected_slot(tree)).pack(side="left", padx=6)
 
         search_slots()
+
+    def _favorite_selected_slot(self, tree):
+        selected = tree.selection()
+        if not selected:
+            messagebox.showwarning("Select parking", "Select a parking slot first.")
+            return
+        slot_id = tree.item(selected[0])["values"][0]
+        slot = next((s for s in read_collection("parking_slots") if s.get("slot_id") == slot_id), None)
+        if not slot:
+            messagebox.showerror("Unavailable", "The selected parking slot no longer exists.")
+            return
+        try:
+            set_favorite(self.current_user["user_id"], slot["facility_id"], True)
+        except ValueError as exc:
+            messagebox.showerror("Unable to save favorite", str(exc))
+            return
+        messagebox.showinfo("Favorite saved", "Parking location added to your favorites.")
 
     # =========================================================================
     # 8B. VISUAL PARKING MAP
@@ -937,7 +1062,8 @@ class UserApp(tk.Tk):
             else:
                 messagebox.showinfo("Slot Status", f"Slot {slot['slot_number']} is currently {slot['current_status']}.")
 
-        ParkingMapFrame(content, owner_id=None, on_slot_click=on_slot_click, dark_mode=False).pack(fill="both", expand=True)
+        ParkingMapFrame(content, owner_id=None, on_slot_click=on_slot_click, dark_mode=False,
+                        approved_only=True).pack(fill="both", expand=True)
 
     # =========================================================================
     # 9. SLOT BOOKING PAGE (+ QR GENERATION + NOTIFICATION)
@@ -953,19 +1079,32 @@ class UserApp(tk.Tk):
         tk.Label(card, text="Confirm Reservation Details", font=FONTS["subtitle"],
                  bg=COLORS["bg_card"], fg=COLORS["text_dark"]).grid(row=0, column=0, columnspan=2, pady=(0, 15))
 
+        slot_record = next(
+            (s for s in read_collection("parking_slots") if s.get("slot_id") == slot_data["slot_id"]),
+            None,
+        )
+        if not slot_record:
+            messagebox.showerror("Slot unavailable", "The selected parking slot no longer exists.")
+            self.show_available_slots()
+            return
+
+        def rate_for_window(date_value, start_value):
+            return get_booking_rate(
+                read_collection("rates"),
+                read_collection("pricing_rules"),
+                slot_record["facility_id"],
+                slot_record["vehicle_type"],
+                date_value,
+                start_value,
+            )
+
         info_txt = (f"Facility: {slot_data['facility_name']}  |  Location: {slot_data['location']}\n"
                     f"Slot: {slot_data['slot_number']}  |  Type: {slot_data['vehicle_type']}  |  "
-                    f"Rate: ₹{slot_data['rate']}/hr")
+                    f"Dynamic rate is shown below")
         tk.Label(card, text=info_txt, font=FONTS["body"], bg="#EFF6FF", fg=COLORS["primary"],
                  relief="groove", padx=10, pady=8).grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 15))
 
-        conn = get_db_connection()
-        cur = conn.cursor()
-        cur.execute("SELECT vehicle_id, registration_number, vehicle_type FROM vehicles WHERE user_id = ?;",
-                    (self.current_user["user_id"],))
-        vehicles = cur.fetchall()
-        conn.close()
-
+        vehicles = [v for v in read_collection("vehicles") if v.get("user_id") == self.current_user["user_id"]]
         if not vehicles:
             messagebox.showwarning("No Vehicles Registered", "Please add a vehicle before booking a slot.")
             self.show_vehicles()
@@ -985,20 +1124,36 @@ class UserApp(tk.Tk):
         entry_date.insert(0, today_str)
         entry_date.grid(row=3, column=1, pady=6)
 
-        now_time = datetime.datetime.now().strftime("%H:%M")
-        later_time = (datetime.datetime.now() + datetime.timedelta(hours=2)).strftime("%H:%M")
+        start_default = datetime.datetime.now() + datetime.timedelta(minutes=5)
+        if start_default.strftime("%Y-%m-%d") != datetime.date.today().strftime("%Y-%m-%d") or start_default.hour >= 21:
+            start_default = datetime.datetime.combine(
+                datetime.date.today() + datetime.timedelta(days=1), datetime.time(8, 0)
+            )
+        end_default = start_default + datetime.timedelta(hours=2)
+        entry_date.delete(0, tk.END)
+        entry_date.insert(0, start_default.strftime("%Y-%m-%d"))
 
         tk.Label(card, text="Start Time (HH:MM):*", font=FONTS["body_bold"], bg=COLORS["bg_card"]).grid(row=4, column=0, sticky="w", pady=6)
         entry_start = ttk.Entry(card, width=27)
-        entry_start.insert(0, now_time)
+        entry_start.insert(0, start_default.strftime("%H:%M"))
         entry_start.grid(row=4, column=1, pady=6)
 
         tk.Label(card, text="End Time (HH:MM):*", font=FONTS["body_bold"], bg=COLORS["bg_card"]).grid(row=5, column=0, sticky="w", pady=6)
         entry_end = ttk.Entry(card, width=27)
-        entry_end.insert(0, later_time)
+        entry_end.insert(0, end_default.strftime("%H:%M"))
+        if slot_data.get("booking_date"):
+            entry_date.delete(0, tk.END)
+            entry_date.insert(0, slot_data["booking_date"])
+        if slot_data.get("start_time"):
+            entry_start.delete(0, tk.END)
+            entry_start.insert(0, slot_data["start_time"])
+        if slot_data.get("end_time"):
+            entry_end.delete(0, tk.END)
+            entry_end.insert(0, slot_data["end_time"])
         entry_end.grid(row=5, column=1, pady=6)
 
-        lbl_est = tk.Label(card, text=f"Estimated Parking Fee: ₹{2 * float(slot_data['rate']):.2f} (2.0 hrs)",
+        initial_rate = rate_for_window(entry_date.get(), entry_start.get())
+        lbl_est = tk.Label(card, text=f"Estimated Parking Fee: ₹{2 * initial_rate:.2f} (2.0 hrs)",
                            font=FONTS["body_bold"], bg=COLORS["bg_card"], fg=COLORS["success"])
         lbl_est.grid(row=6, column=0, columnspan=2, pady=10)
 
@@ -1008,16 +1163,19 @@ class UserApp(tk.Tk):
                 t2 = datetime.datetime.strptime(entry_end.get().strip(), "%H:%M")
                 diff = (t2 - t1).total_seconds() / 3600.0
                 if diff > 0:
-                    hrs = max(1.0, round(diff, 1))
-                    lbl_est.config(text=f"Estimated Duration: {hrs:.1f} hrs  |  Estimated Fee: ₹{hrs * float(slot_data['rate']):.2f}",
+                    hrs = max(1, math.ceil(diff))
+                    rate = rate_for_window(entry_date.get().strip(), entry_start.get().strip())
+                    lbl_est.config(text=f"Estimated Duration: {diff:.1f} hrs  |  Rate: ₹{rate:.2f}/hr  |  Estimated Fee: ₹{hrs * rate:.2f} ({hrs} billable hour(s))",
                                    fg=COLORS["success"])
                 else:
                     lbl_est.config(text="End time must be after start time", fg=COLORS["danger"])
-            except Exception:
-                pass
+            except ValueError:
+                lbl_est.config(text="Enter a valid date and time to estimate the fee.", fg=COLORS["danger"])
 
         entry_start.bind("<KeyRelease>", calc_est)
         entry_end.bind("<KeyRelease>", calc_est)
+        entry_date.bind("<KeyRelease>", calc_est)
+        calc_est()
 
         def confirm_booking():
             sel_veh = combo_v.get()
@@ -1038,44 +1196,29 @@ class UserApp(tk.Tk):
 
             veh_id = veh_map[sel_veh]
             veh_reg = sel_veh.split(" (")[0]
-
-            conn = get_db_connection()
-            cur = conn.cursor()
             try:
-                cur.execute("SELECT current_status FROM parking_slots WHERE slot_id = ?;", (slot_data["slot_id"],))
-                srow = cur.fetchone()
-                if not srow or srow["current_status"] != "Available":
-                    messagebox.showerror("Unavailable", "This slot is no longer Available.")
-                    return
-
-                cur.execute(
-                    """SELECT COUNT(*) FROM bookings
-                       WHERE slot_id = ? AND booking_date = ?
-                         AND booking_status IN ('Confirmed', 'Checked-in')
-                         AND NOT (end_time <= ? OR start_time >= ?);""",
-                    (slot_data["slot_id"], b_date, s_time, e_time)
-                )
-                if cur.fetchone()[0] > 0:
-                    messagebox.showerror("Conflict", "This slot already has an overlapping reservation.")
-                    return
-
-                cur.execute(
-                    """INSERT INTO bookings (user_id, vehicle_id, slot_id, booking_date, start_time, end_time, booking_status)
-                       VALUES (?, ?, ?, ?, ?, ?, 'Confirmed');""",
-                    (self.current_user["user_id"], veh_id, slot_data["slot_id"], b_date, s_time, e_time)
-                )
-                booking_id = cur.lastrowid
-                cur.execute("UPDATE parking_slots SET current_status = 'Reserved' WHERE slot_id = ?;", (slot_data["slot_id"],))
-                conn.commit()
-            except Exception as e:
-                messagebox.showerror("Database Error", str(e))
+                booking_rate = rate_for_window(b_date, s_time)
+            except ValueError as exc:
+                messagebox.showerror("Invalid pricing window", str(exc))
                 return
-            finally:
-                conn.close()
+
+            ok, msg, booking_id = create_booking_atomic(
+                self.current_user["user_id"],
+                veh_id,
+                slot_data["slot_id"],
+                b_date,
+                s_time,
+                e_time,
+            )
+            if not ok:
+                messagebox.showerror("Slot Already Booked", msg)
+                self.show_available_slots()
+                return
 
             token, qr_path = generate_booking_qr(booking_id, self.current_user["user_id"], slot_data["slot_id"])
-            hrs = max(1.0, round((t2 - t1).total_seconds() / 3600.0, 1))
-            est_fee = hrs * float(slot_data["rate"])
+            duration = (t2 - t1).total_seconds() / 3600.0
+            hrs = max(1, math.ceil(duration))
+            est_fee = hrs * booking_rate
 
             create_notification(
                 "User", self.current_user["user_id"],
@@ -1099,7 +1242,216 @@ class UserApp(tk.Tk):
                       command=self.show_available_slots).pack(side="left", padx=5)
 
     # =========================================================================
-    # 10. MY BOOKINGS PAGE (+ QR PASS + PDF RECEIPT)
+    # 10. MY QR CODES PAGE (LIVE ENTRY / EXIT STATUS)
+    # =========================================================================
+    def show_my_qr_codes(self):
+        content = self._nav_shell("qrcodes")
+        main_area = tk.Frame(content, bg=COLORS["bg_main"], padx=20, pady=15)
+        main_area.pack(fill="both", expand=True)
+
+        header = tk.Frame(main_area, bg=COLORS["bg_main"])
+        header.pack(fill="x", pady=(0, 10))
+        tk.Label(header, text="My QR Codes", font=FONTS["header"],
+                 bg=COLORS["bg_main"], fg=COLORS["text_dark"]).pack(side="left")
+        tk.Label(header, text="Booking status refreshes automatically",
+                 font=FONTS["small"], bg=COLORS["bg_main"],
+                 fg=COLORS["text_muted"]).pack(side="right", pady=(8, 0))
+
+        qr_cards = ctk.CTkScrollableFrame(main_area, fg_color=COLORS["bg_main"])
+        qr_cards.pack(fill="both", expand=True)
+        qr_cache = {}
+
+        def display_time(value):
+            if not value:
+                return "-"
+            try:
+                return datetime.datetime.strptime(value[:19], "%Y-%m-%d %H:%M:%S").strftime("%d %b %Y, %H:%M")
+            except ValueError:
+                return value
+
+        def open_qr(booking_id, slot_id, displayed_token):
+            latest = next(
+                (b for b in read_collection("bookings")
+                 if b.get("booking_id") == booking_id
+                 and b.get("user_id") == self.current_user["user_id"]),
+                None,
+            )
+            if not latest or latest.get("booking_status") not in ("Confirmed", "Checked-in"):
+                messagebox.showinfo("QR Inactive", "This booking's QR code is no longer active.")
+                render_cards()
+                return
+            try:
+                token, path = generate_booking_qr(
+                    booking_id, self.current_user["user_id"], slot_id
+                )
+            except ValueError as exc:
+                messagebox.showerror("QR Unavailable", str(exc))
+                render_cards()
+                return
+            if token != displayed_token or qr_cache.get(booking_id) != (token, path):
+                qr_cache[booking_id] = (token, path)
+            show_qr_popup(self, booking_id, path, token)
+
+        def add_detail(parent, label, value, color=COLORS["text_dark"]):
+            line = tk.Frame(parent, bg="#FFFFFF")
+            line.pack(fill="x", pady=2)
+            tk.Label(line, text=f"{label}:", width=18, anchor="w",
+                     font=FONTS["small"], bg="#FFFFFF",
+                     fg=COLORS["text_muted"]).pack(side="left")
+            tk.Label(line, text=str(value), anchor="w", wraplength=460,
+                     justify="left", font=FONTS["body_bold"],
+                     bg="#FFFFFF", fg=color).pack(side="left", fill="x", expand=True)
+
+        def render_cards():
+            if not qr_cards.winfo_exists():
+                return
+            for child in qr_cards.winfo_children():
+                child.destroy()
+
+            user_id = self.current_user["user_id"]
+            bookings = [
+                b for b in read_collection("bookings")
+                if b.get("user_id") == user_id
+            ]
+            bookings.sort(key=lambda b: b.get("booking_id", 0), reverse=True)
+            slots = {s.get("slot_id"): s for s in read_collection("parking_slots")}
+            facilities = {f.get("facility_id"): f for f in read_collection("facilities")}
+            vehicles = {v.get("vehicle_id"): v for v in read_collection("vehicles")}
+            sessions = read_collection("sessions")
+            payments = read_collection("payments")
+
+            if not bookings:
+                tk.Label(qr_cards, text="No bookings yet. Book a parking slot to get a QR ticket.",
+                         font=FONTS["body"], bg=COLORS["bg_main"],
+                         fg=COLORS["text_muted"]).pack(pady=30)
+                return
+
+            for booking in bookings:
+                booking_id = booking.get("booking_id")
+                slot = slots.get(booking.get("slot_id"), {})
+                facility = facilities.get(slot.get("facility_id"), {})
+                vehicle = vehicles.get(booking.get("vehicle_id"), {})
+                status = booking.get("booking_status", "Unknown")
+                booking_sessions = sorted(
+                    (s for s in sessions if s.get("booking_id") == booking_id),
+                    key=lambda s: s.get("session_id", 0),
+                    reverse=True,
+                )
+                session = booking_sessions[0] if booking_sessions else {}
+                session_id = session.get("session_id")
+                payment = next(
+                    (p for p in reversed(payments)
+                     if session_id is not None and p.get("session_id") == session_id),
+                    {},
+                )
+                actual_entry = session.get("actual_entry")
+                actual_exit = session.get("actual_exit")
+
+                if status == "Checked-in":
+                    status_color = "#15803D"
+                    entry_status = "CHECKED IN"
+                elif status == "Confirmed":
+                    status_color = "#2563EB"
+                    entry_status = "WAITING FOR ENTRY"
+                elif status == "Completed":
+                    status_color = "#64748B"
+                    entry_status = "CHECKED IN" if actual_entry else "NOT ENTERED"
+                else:
+                    status_color = "#DC2626"
+                    entry_status = "NOT ENTERED • INACTIVE"
+                exit_status = "CHECKED OUT" if status == "Completed" or actual_exit else (
+                    "WAITING FOR EXIT" if status == "Checked-in" else "NOT CHECKED OUT"
+                )
+                exit_color = "#64748B" if exit_status == "CHECKED OUT" else (
+                    "#15803D" if status == "Checked-in" else COLORS["text_muted"]
+                )
+
+                card = tk.Frame(qr_cards, bg="#FFFFFF", bd=1, relief="solid", padx=14, pady=12)
+                card.pack(fill="x", pady=(0, 12), padx=4)
+                tk.Label(
+                    card,
+                    text=f"{facility.get('name', 'Parking location')} — Slot {slot.get('slot_number', '-')}",
+                    font=FONTS["subtitle"], bg="#FFFFFF", fg=COLORS["text_dark"],
+                ).pack(anchor="w", pady=(0, 8))
+                body = tk.Frame(card, bg="#FFFFFF")
+                body.pack(fill="x")
+                details = tk.Frame(body, bg="#FFFFFF")
+                details.pack(side="left", fill="both", expand=True, padx=(0, 12))
+
+                add_detail(details, "Booking ID", f"#{booking_id}")
+                add_detail(details, "Parking location", facility.get("location", "-"))
+                add_detail(details, "Parking slot", slot.get("slot_number", "-"))
+                add_detail(details, "Vehicle", vehicle.get("registration_number", "-"))
+                add_detail(details, "Booking date", booking.get("booking_date", "-"))
+                add_detail(details, "Booking time", f"{booking.get('start_time', '-')} – {booking.get('end_time', '-')}")
+                add_detail(details, "Booking status", status, status_color)
+                add_detail(
+                    details, "Entry status",
+                    f"{entry_status}{' • ' + display_time(actual_entry) if actual_entry else ''}",
+                    "#15803D" if actual_entry else ("#D97706" if status == "Confirmed" else status_color),
+                )
+                add_detail(
+                    details, "Exit status",
+                    f"{exit_status}{' • ' + display_time(actual_exit) if actual_exit else ''}",
+                    exit_color,
+                )
+                if actual_exit:
+                    duration = payment.get("duration_hours")
+                    amount = payment.get("amount")
+                    add_detail(details, "Total duration", f"{float(duration):.2f} hours" if duration is not None else "-")
+                    add_detail(details, "Final parking fee", f"₹{float(amount):.2f}" if amount is not None else "-")
+
+                qr_panel = tk.Frame(body, bg="#FFFFFF", padx=10)
+                qr_panel.pack(side="right", fill="y")
+                qr_active = status in ("Confirmed", "Checked-in") and booking.get("qr_status") != "Inactive"
+                if qr_active:
+                    try:
+                        cached = qr_cache.get(booking_id)
+                        if (
+                            not cached
+                            or cached[0] != booking.get("qr_token")
+                            or not os.path.isfile(cached[1])
+                        ):
+                            cached = generate_booking_qr(
+                                booking_id, user_id, booking.get("slot_id")
+                            )
+                            qr_cache[booking_id] = cached
+                        token, qr_path = cached
+                        photo = tk.PhotoImage(file=qr_path)
+                        factor = max(1, photo.width() // 128)
+                        photo = photo.subsample(factor, factor)
+                        qr_image = tk.Label(qr_panel, image=photo, bg="#FFFFFF")
+                        qr_image.image = photo
+                        qr_image.pack()
+                        tk.Label(
+                            qr_panel,
+                            text=f"Booking #{booking_id}\n{facility.get('name', '-')} • Slot {slot.get('slot_number', '-')}\n{vehicle.get('registration_number', '-')}",
+                            font=FONTS["small"], bg="#FFFFFF", fg=COLORS["text_muted"],
+                            justify="center",
+                        ).pack(pady=(4, 6))
+                        ctk.CTkButton(
+                            qr_panel, text="Open Larger QR", width=145,
+                            command=lambda bid=booking_id, sid=booking.get("slot_id"), qr_token=token:
+                                open_qr(bid, sid, qr_token),
+                        ).pack()
+                    except (OSError, tk.TclError, ValueError) as exc:
+                        tk.Label(qr_panel, text=f"QR unavailable:\n{exc}", wraplength=150,
+                                 font=FONTS["small"], bg="#FFFFFF", fg="#B91C1C").pack(pady=18)
+                else:
+                    tk.Label(qr_panel, text="QR INACTIVE", font=FONTS["body_bold"],
+                             bg="#FFFFFF", fg="#DC2626").pack(pady=28)
+
+        def poll_status():
+            if not qr_cards.winfo_exists():
+                return
+            render_cards()
+            self.after(4000, poll_status)
+
+        render_cards()
+        self.after(4000, poll_status)
+
+    # =========================================================================
+    # 11. MY BOOKINGS PAGE (+ QR PASS + PDF RECEIPT)
     # =========================================================================
     def show_my_bookings(self):
         content = self._nav_shell("bookings")
@@ -1123,21 +1475,20 @@ class UserApp(tk.Tk):
         def load_bookings():
             for r in tree.get_children():
                 tree.delete(r)
-            conn = get_db_connection()
-            cur = conn.cursor()
-            cur.execute(
-                """SELECT b.booking_id, b.booking_date, (b.start_time || ' - ' || b.end_time),
-                          pf.name, ps.slot_number, v.registration_number, b.booking_status
-                   FROM bookings b
-                   JOIN parking_slots ps ON b.slot_id = ps.slot_id
-                   JOIN parking_facilities pf ON ps.facility_id = pf.facility_id
-                   JOIN vehicles v ON b.vehicle_id = v.vehicle_id
-                   WHERE b.user_id = ? ORDER BY b.booking_id DESC;""",
-                (self.current_user["user_id"],)
-            )
-            for row in cur.fetchall():
-                tree.insert("", "end", values=tuple(row))
-            conn.close()
+            bookings = [b for b in read_collection("bookings") if b.get("user_id") == self.current_user["user_id"]]
+            bookings.sort(key=lambda b: b.get("booking_id", 0), reverse=True)
+            slots = {s["slot_id"]: s for s in read_collection("parking_slots")}
+            facs = {f["facility_id"]: f for f in read_collection("facilities")}
+            vehs = {v["vehicle_id"]: v for v in read_collection("vehicles")}
+            for b in bookings:
+                sl = slots.get(b["slot_id"], {})
+                fac = facs.get(sl.get("facility_id"), {})
+                v = vehs.get(b["vehicle_id"], {})
+                tree.insert("", "end", values=(
+                    b["booking_id"], b["booking_date"], f"{b['start_time']} - {b['end_time']}",
+                    fac.get("name", "-"), sl.get("slot_number", "-"),
+                    v.get("registration_number", "-"), b["booking_status"]
+                ))
 
         def view_qr():
             sel = tree.selection()
@@ -1145,14 +1496,54 @@ class UserApp(tk.Tk):
                 messagebox.showwarning("Select Booking", "Select a booking to view its QR Pass.")
                 return
             b_id = tree.item(sel[0])["values"][0]
-            conn = get_db_connection()
-            cur = conn.cursor()
-            cur.execute("SELECT slot_id, qr_token FROM bookings WHERE booking_id = ?;", (b_id,))
-            row = cur.fetchone()
-            conn.close()
-            if row:
-                token, path = generate_booking_qr(b_id, self.current_user["user_id"], row["slot_id"])
+            b = next((x for x in read_collection("bookings")
+                      if x.get("booking_id") == b_id
+                      and x.get("user_id") == self.current_user["user_id"]), None)
+            if not b:
+                messagebox.showerror("Booking not found", "The selected booking is unavailable.")
+                return
+            if b.get("booking_status") not in ("Confirmed", "Checked-in"):
+                messagebox.showinfo("QR Inactive", "This booking's QR code is no longer active.")
+                return
+            try:
+                token, path = generate_booking_qr(b_id, self.current_user["user_id"], b["slot_id"])
                 show_qr_popup(self, b_id, path, token)
+            except ValueError as exc:
+                messagebox.showerror("QR Unavailable", str(exc))
+
+        def download_qr():
+            sel = tree.selection()
+            if not sel:
+                messagebox.showwarning("Select Booking", "Select a booking to download its QR ticket.")
+                return
+            booking_id = tree.item(sel[0])["values"][0]
+            booking = next(
+                (b for b in read_collection("bookings")
+                 if b.get("booking_id") == booking_id
+                 and b.get("user_id") == self.current_user["user_id"]),
+                None,
+            )
+            if not booking:
+                messagebox.showerror("Booking not found", "The selected booking is unavailable.")
+                return
+            if booking.get("booking_status") not in ("Confirmed", "Checked-in"):
+                messagebox.showinfo("QR Inactive", "This booking's QR code is no longer active.")
+                return
+            try:
+                _token, qr_path = generate_booking_qr(
+                    booking_id, self.current_user["user_id"], booking["slot_id"]
+                )
+            except ValueError as exc:
+                messagebox.showerror("QR Unavailable", str(exc))
+                return
+            save_path = filedialog.asksaveasfilename(
+                defaultextension=".png",
+                filetypes=[("PNG Images", "*.png")],
+                initialfile=f"ParkSlot_Ticket_B{booking_id}.png",
+            )
+            if save_path:
+                shutil.copy2(qr_path, save_path)
+                messagebox.showinfo("Ticket Downloaded", f"QR parking ticket saved to:\n{save_path}")
 
         def download_receipt():
             sel = tree.selection()
@@ -1190,33 +1581,197 @@ class UserApp(tk.Tk):
                 return
             if not messagebox.askyesno("Cancel Booking", f"Cancel booking #{b_id}?"):
                 return
-            conn = get_db_connection()
-            cur = conn.cursor()
-            cur.execute("SELECT slot_id FROM bookings WHERE booking_id = ?;", (b_id,))
-            slot_id = cur.fetchone()[0]
-            cur.execute("UPDATE bookings SET booking_status = 'Cancelled', cancellation_reason = 'Cancelled by User' WHERE booking_id = ?;", (b_id,))
-            cur.execute("UPDATE parking_slots SET current_status = 'Available' WHERE slot_id = ?;", (slot_id,))
-            conn.commit()
-            conn.close()
+            ok, msg, _ = cancel_booking_atomic(b_id, reason="Cancelled by User", expected_user_id=self.current_user["user_id"])
+            if not ok:
+                messagebox.showerror("Error", msg)
+                return
 
-            create_notification("User", self.current_user["user_id"], "Booking Cancelled",
-                                f"Booking #{b_id} has been cancelled and the slot was released.",
-                                event_type="warning", email_address=self.current_user["email"])
-            process_waitlist_for_slot(slot_id)
-            messagebox.showinfo("Cancelled", f"Booking #{b_id} has been cancelled.")
+            messagebox.showinfo("Cancelled", msg)
             load_bookings()
+
+        def extend_booking():
+            sel = tree.selection()
+            if not sel:
+                messagebox.showwarning("Select Booking", "Select a booking to extend.")
+                return
+            values = tree.item(sel[0])["values"]
+            booking_id, current_status = values[0], values[6]
+            if current_status not in ("Confirmed", "Checked-in"):
+                messagebox.showerror("Cannot extend", f"Booking status is {current_status}.")
+                return
+            new_end = simpledialog.askstring(
+                "Extend Parking",
+                "Enter the new end time (HH:MM):",
+                parent=self,
+            )
+            if not new_end:
+                return
+            ok, msg, _fee = extend_booking_atomic(
+                booking_id, self.current_user["user_id"], new_end.strip()
+            )
+            if not ok:
+                messagebox.showerror("Extension unavailable", msg)
+                return
+            messagebox.showinfo("Booking extended", msg)
+            load_bookings()
+
+        def rate_booking():
+            sel = tree.selection()
+            if not sel:
+                messagebox.showwarning("Select Booking", "Select a completed booking to review.")
+                return
+            values = tree.item(sel[0])["values"]
+            booking_id, status = values[0], values[6]
+            if status != "Completed":
+                messagebox.showerror("Review unavailable", "You can review a location after completing a booking.")
+                return
+            rating = simpledialog.askinteger(
+                "Parking Rating", "Rate this location from 1 to 5:", minvalue=1, maxvalue=5, parent=self
+            )
+            if rating is None:
+                return
+            comment = simpledialog.askstring(
+                "Written Review", "Write a review (optional):", parent=self
+            ) or ""
+            try:
+                submit_review(self.current_user["user_id"], booking_id, rating, comment)
+            except ValueError as exc:
+                messagebox.showerror("Review not saved", str(exc))
+                return
+            messagebox.showinfo("Thank you", "Your rating and review have been saved.")
 
         btn_row = tk.Frame(card, bg=COLORS["bg_card"])
         btn_row.pack(fill="x", pady=(12, 0))
         ctk.CTkButton(btn_row, text="📱 View QR Pass", width=130, command=view_qr).pack(side="left", padx=(0, 6))
+        ctk.CTkButton(btn_row, text="⬇ Download QR", width=125, fg_color="#7C3AED",
+                      command=download_qr).pack(side="left", padx=(0, 6))
         ctk.CTkButton(btn_row, text="📄 PDF Receipt", width=125, fg_color="#16A34A", hover_color="#15803D",
                       command=download_receipt).pack(side="left", padx=(0, 6))
         ctk.CTkButton(btn_row, text="💳 Fee Details", width=120, fg_color="#0EA5E9",
                       command=view_details).pack(side="left", padx=(0, 6))
         ctk.CTkButton(btn_row, text="❌ Cancel Booking", width=130, fg_color="#DC2626", hover_color="#B91C1C",
                       command=cancel_booking).pack(side="left")
+        ctk.CTkButton(btn_row, text="⏱ Extend", width=100, fg_color="#0EA5E9",
+                      command=extend_booking).pack(side="left", padx=6)
+        ctk.CTkButton(btn_row, text="⭐ Rate Completed", width=140, fg_color="#7C3AED",
+                      command=rate_booking).pack(side="left")
 
         load_bookings()
+
+    def show_favorites(self):
+        content = self._nav_shell("favorites")
+        main_area = tk.Frame(content, bg=COLORS["bg_main"], padx=20, pady=15)
+        main_area.pack(fill="both", expand=True)
+        card = tk.Frame(main_area, bg=COLORS["bg_card"], bd=1, relief="solid", padx=15, pady=12)
+        card.pack(fill="both", expand=True)
+
+        cols = ("facility_id", "name", "location", "available", "rating")
+        tree = ttk.Treeview(card, columns=cols, show="headings", height=12)
+        for col, title, width in [
+            ("facility_id", "ID", 55), ("name", "Parking Location", 220),
+            ("location", "Address", 260), ("available", "Available Slots", 110),
+            ("rating", "Average Rating", 120),
+        ]:
+            tree.heading(col, text=title)
+            tree.column(col, width=width, anchor="center" if col in ("facility_id", "available", "rating") else "w")
+        tree.pack(fill="both", expand=True)
+
+        def load_favorites():
+            tree.delete(*tree.get_children())
+            slots = read_collection("parking_slots")
+            for facility in get_favorites(self.current_user["user_id"]):
+                if facility.get("approval_status", "Approved") != "Approved":
+                    continue
+                available = sum(
+                    1 for slot in slots
+                    if slot.get("facility_id") == facility["facility_id"]
+                    and slot.get("current_status") == "Available"
+                )
+                avg, count = get_facility_rating(facility["facility_id"])
+                tree.insert("", "end", values=(
+                    facility["facility_id"], facility["name"], facility["location"],
+                    available, f"{avg:.1f} ({count})" if count else "No reviews",
+                ))
+
+        def remove_favorite():
+            selected = tree.selection()
+            if not selected:
+                messagebox.showwarning("Select location", "Select a favorite location to remove.")
+                return
+            facility_id = tree.item(selected[0])["values"][0]
+            set_favorite(self.current_user["user_id"], facility_id, False)
+            load_favorites()
+
+        ctk.CTkButton(card, text="Remove Favorite", fg_color="#DC2626",
+                      command=remove_favorite).pack(anchor="w", pady=(10, 0))
+        load_favorites()
+
+    def show_feedback(self):
+        content = self._nav_shell("complaints")
+        main_area = tk.Frame(content, bg=COLORS["bg_main"], padx=20, pady=15)
+        main_area.pack(fill="both", expand=True)
+        form = tk.Frame(main_area, bg=COLORS["bg_card"], bd=1, relief="solid", padx=18, pady=14)
+        form.pack(fill="x", pady=(0, 12))
+
+        tk.Label(form, text="Submit Feedback or Complaint", font=FONTS["subtitle"],
+                 bg=COLORS["bg_card"], fg=COLORS["text_dark"]).grid(row=0, column=0, columnspan=2, sticky="w")
+        tk.Label(form, text="Subject:", font=FONTS["body_bold"], bg=COLORS["bg_card"]).grid(row=1, column=0, sticky="w", pady=6)
+        subject = ttk.Entry(form, width=60)
+        subject.grid(row=1, column=1, sticky="w", pady=6)
+        tk.Label(form, text="Booking:", font=FONTS["body_bold"], bg=COLORS["bg_card"]).grid(row=2, column=0, sticky="w", pady=6)
+        bookings = [b for b in read_collection("bookings") if b.get("user_id") == self.current_user["user_id"]]
+        booking_options = ["General"] + [f"#{b['booking_id']} ({b['booking_date']})" for b in bookings]
+        booking_map = {f"#{b['booking_id']} ({b['booking_date']})": b["booking_id"] for b in bookings}
+        combo_booking = ttk.Combobox(form, values=booking_options, state="readonly", width=24)
+        combo_booking.current(0)
+        combo_booking.grid(row=2, column=1, sticky="w", pady=6)
+        tk.Label(form, text="Details:", font=FONTS["body_bold"], bg=COLORS["bg_card"]).grid(row=3, column=0, sticky="nw", pady=6)
+        details = tk.Text(form, width=60, height=4, wrap="word")
+        details.grid(row=3, column=1, sticky="w", pady=6)
+
+        def submit():
+            try:
+                selected_booking = booking_map.get(combo_booking.get())
+                complaint_id = submit_complaint(
+                    self.current_user["user_id"], subject.get(), details.get("1.0", tk.END),
+                    selected_booking,
+                )
+            except ValueError as exc:
+                messagebox.showerror("Not submitted", str(exc))
+                return
+            messagebox.showinfo("Submitted", f"Complaint #{complaint_id} has been sent to ParkSlot support.")
+            subject.delete(0, tk.END)
+            details.delete("1.0", tk.END)
+            load_complaints()
+
+        ctk.CTkButton(form, text="Submit", command=submit).grid(row=4, column=1, sticky="e", pady=(6, 0))
+
+        table = tk.Frame(main_area, bg=COLORS["bg_card"], bd=1, relief="solid", padx=15, pady=12)
+        table.pack(fill="both", expand=True)
+        columns = ("id", "subject", "status", "response", "updated")
+        complaints_tree = ttk.Treeview(table, columns=columns, show="headings", height=8)
+        for col, title, width in [
+            ("id", "ID", 55), ("subject", "Subject", 220), ("status", "Status", 100),
+            ("response", "Admin Response", 350), ("updated", "Updated", 150),
+        ]:
+            complaints_tree.heading(col, text=title)
+            complaints_tree.column(col, width=width, anchor="center" if col == "id" else "w")
+        complaints_tree.pack(fill="both", expand=True)
+
+        def load_complaints():
+            complaints_tree.delete(*complaints_tree.get_children())
+            own = [
+                complaint for complaint in read_collection("complaints")
+                if complaint.get("user_id") == self.current_user["user_id"]
+            ]
+            own.sort(key=lambda complaint: complaint.get("complaint_id", 0), reverse=True)
+            for complaint in own:
+                complaints_tree.insert("", "end", values=(
+                    complaint["complaint_id"], complaint["subject"], complaint["status"],
+                    complaint.get("admin_response", ""), complaint.get("updated_at", ""),
+                ))
+
+        load_complaints()
 
     # =========================================================================
     # 10B. WAITING LIST MANAGEMENT PAGE
@@ -1231,14 +1786,14 @@ class UserApp(tk.Tk):
         tk.Label(form_card, text="Join Waiting List (When Parking Is Full)", font=FONTS["subtitle"],
                  bg=COLORS["bg_card"], fg=COLORS["text_dark"]).grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 8))
 
-        conn = get_db_connection()
-        cur = conn.cursor()
-        cur.execute("SELECT facility_id, name FROM parking_facilities ORDER BY name;")
-        facs = cur.fetchall()
-        cur.execute("SELECT vehicle_id, registration_number, vehicle_type FROM vehicles WHERE user_id = ?;",
-                    (self.current_user["user_id"],))
-        vehs = cur.fetchall()
-        conn.close()
+        facs = sorted(
+            [
+                f for f in read_collection("facilities")
+                if f.get("approval_status", "Approved") == "Approved"
+            ],
+            key=lambda f: f.get("name", ""),
+        )
+        vehs = [v for v in read_collection("vehicles") if v.get("user_id") == self.current_user["user_id"]]
 
         fac_map = {f["name"]: f["facility_id"] for f in facs}
         veh_map = {f"{v['registration_number']} ({v['vehicle_type']})": (v["vehicle_id"], v["vehicle_type"]) for v in vehs}
@@ -1286,21 +1841,15 @@ class UserApp(tk.Tk):
         def load_wl():
             for r in tree.get_children():
                 tree.delete(r)
-            conn = get_db_connection()
-            cur = conn.cursor()
-            cur.execute(
-                """SELECT w.waitlist_id, COALESCE(pf.name, 'Any'), w.vehicle_type,
-                          COALESCE(w.booking_date, '-'), (w.requested_start || ' - ' || w.requested_end),
-                          w.priority_order, w.queue_status
-                   FROM waitlist w
-                   LEFT JOIN parking_facilities pf ON w.facility_id = pf.facility_id
-                   WHERE w.user_id = ?
-                   ORDER BY w.waitlist_id DESC;""",
-                (self.current_user["user_id"],)
-            )
-            for r in cur.fetchall():
-                tree.insert("", "end", values=tuple(r))
-            conn.close()
+            facs_by_id = {f["facility_id"]: f["name"] for f in read_collection("facilities")}
+            wl = [w for w in read_collection("waitlist") if w.get("user_id") == self.current_user["user_id"]]
+            wl.sort(key=lambda w: w.get("waitlist_id", 0), reverse=True)
+            for w in wl:
+                tree.insert("", "end", values=(
+                    w["waitlist_id"], facs_by_id.get(w.get("facility_id"), "Any"), w.get("vehicle_type", "Car"),
+                    w.get("booking_date") or "-", f"{w.get('requested_start', '')} - {w.get('requested_end', '')}",
+                    w.get("priority_order", 1), w.get("queue_status", "Waiting")
+                ))
 
         def do_join():
             if not fac_map or not veh_map:
@@ -1319,12 +1868,14 @@ class UserApp(tk.Tk):
                 messagebox.showwarning("Select", "Select a waiting list entry to cancel.")
                 return
             wid = tree.item(sel[0])["values"][0]
-            conn = get_db_connection()
-            cur = conn.cursor()
-            cur.execute("UPDATE waitlist SET queue_status = 'Cancelled' WHERE waitlist_id = ? AND user_id = ?;",
-                        (wid, self.current_user["user_id"]))
-            conn.commit()
-            conn.close()
+            with storage_transaction() as tx:
+                wl = tx.get("waitlist")
+                for w in wl:
+                    if w.get("waitlist_id") == wid and w.get("user_id") == self.current_user["user_id"]:
+                        w["queue_status"] = "Cancelled"
+                        tx.mark_dirty("waitlist")
+                        break
+                tx.commit()
             load_wl()
 
         ctk.CTkButton(form_card, text="+ Join Waiting List", width=150, command=do_join).grid(
@@ -1352,20 +1903,17 @@ class UserApp(tk.Tk):
         tk.Label(card, text="Select Booking for Fee Breakdown & PDF Receipt:", font=FONTS["body_bold"],
                  bg=COLORS["bg_card"]).pack(anchor="w", pady=(0, 5))
 
-        conn = get_db_connection()
-        cur = conn.cursor()
-        cur.execute(
-            """SELECT b.booking_id, b.booking_date, ps.slot_number, pf.name
-               FROM bookings b
-               JOIN parking_slots ps ON b.slot_id = ps.slot_id
-               JOIN parking_facilities pf ON ps.facility_id = pf.facility_id
-               WHERE b.user_id = ? ORDER BY b.booking_id DESC;""",
-            (self.current_user["user_id"],)
-        )
-        all_b = cur.fetchall()
-        conn.close()
+        bookings = [b for b in read_collection("bookings") if b.get("user_id") == self.current_user["user_id"]]
+        bookings.sort(key=lambda b: b.get("booking_id", 0), reverse=True)
+        slots = {s["slot_id"]: s for s in read_collection("parking_slots")}
+        facs = {f["facility_id"]: f for f in read_collection("facilities")}
 
-        b_map = {f"#{b['booking_id']} - {b['booking_date']} ({b['name']} / {b['slot_number']})": b["booking_id"] for b in all_b}
+        b_map = {}
+        for b in bookings:
+            sl = slots.get(b["slot_id"], {})
+            fac = facs.get(sl.get("facility_id"), {})
+            b_map[f"#{b['booking_id']} - {b['booking_date']} ({fac.get('name', '-')} / {sl.get('slot_number', '-')})"] = b["booking_id"]
+
         combo_b = ttk.Combobox(card, values=list(b_map.keys()), width=54, state="readonly")
         combo_b.pack(pady=(0, 15))
 
@@ -1380,53 +1928,44 @@ class UserApp(tk.Tk):
             if not sel_key:
                 return
             b_id = b_map[sel_key]
-            conn = get_db_connection()
-            cur = conn.cursor()
-            cur.execute(
-                """SELECT b.booking_id, b.booking_date, b.start_time, b.end_time, b.booking_status,
-                          ps.slot_number, pf.name, pf.location,
-                          COALESCE(pr.rate_per_hour, 30.0) AS rate,
-                          fp.amount, fp.overstay_charge, fp.payment_status, fp.duration_hours
-                   FROM bookings b
-                   JOIN parking_slots ps ON b.slot_id = ps.slot_id
-                   JOIN parking_facilities pf ON ps.facility_id = pf.facility_id
-                   LEFT JOIN parking_rates pr ON (ps.facility_id = pr.facility_id AND ps.vehicle_type = pr.vehicle_type)
-                   LEFT JOIN parking_sessions s ON b.booking_id = s.booking_id
-                   LEFT JOIN fees_payments fp ON s.session_id = fp.session_id
-                   WHERE b.booking_id = ?
-                   ORDER BY s.session_id DESC LIMIT 1;""",
-                (b_id,)
-            )
-            item = cur.fetchone()
-            conn.close()
-            if item:
-                rate = float(item["rate"])
-                try:
-                    t1 = datetime.datetime.strptime(item["start_time"], "%H:%M")
-                    t2 = datetime.datetime.strptime(item["end_time"], "%H:%M")
-                    hrs = max(1.0, round((t2 - t1).total_seconds() / 3600.0, 1))
-                except Exception:
-                    hrs = float(item["duration_hours"] or 2.0)
+            b = next((x for x in read_collection("bookings") if x.get("booking_id") == b_id), None)
+            if not b:
+                return
+            sl = {s["slot_id"]: s for s in read_collection("parking_slots")}.get(b["slot_id"], {})
+            fac = {f["facility_id"]: f for f in read_collection("facilities")}.get(sl.get("facility_id"), {})
+            rate = float(b.get("rate_per_hour") or get_rate_for_slot(
+                read_collection("rates"), sl.get("facility_id"), sl.get("vehicle_type")
+            ))
+            sessions = [s for s in read_collection("sessions") if s.get("booking_id") == b_id]
+            sess = max(sessions, key=lambda x: x.get("session_id", 0)) if sessions else None
+            fp = next((p for p in reversed(read_collection("payments")) if sess and p.get("session_id") == sess.get("session_id")), None)
 
-                dur_hrs = float(item["duration_hours"]) if item["duration_hours"] is not None else hrs
-                overstay_c = float(item["overstay_charge"] or 0.0)
-                est_fee = dur_hrs * rate + overstay_c
-                final_str = f"₹{item['amount']:.2f}" if item["amount"] is not None else f"₹{est_fee:.2f} (Estimated)"
-                pay_status = item["payment_status"] or "Unpaid / Pending"
+            try:
+                t1 = datetime.datetime.strptime(b["start_time"], "%H:%M")
+                t2 = datetime.datetime.strptime(b["end_time"], "%H:%M")
+                hrs = max(1.0, round((t2 - t1).total_seconds() / 3600.0, 1))
+            except Exception:
+                hrs = float((fp or {}).get("duration_hours") or 2.0)
 
-                lbl_desc.config(text=(
-                    f"Booking Ref:       #{item['booking_id']} ({item['booking_status']})\n"
-                    f"Facility:          {item['name']} ({item['location']})\n"
-                    f"Slot Number:       {item['slot_number']}\n"
-                    f"Scheduled Time:    {item['booking_date']} | {item['start_time']} - {item['end_time']}\n"
-                    f"{'─' * 48}\n"
-                    f"Parking Duration:  {dur_hrs:.1f} Hours\n"
-                    f"Rate per Hour:     ₹{rate:.2f}\n"
-                    f"Overstay Charge:   ₹{overstay_c:.2f}\n"
-                    f"{'─' * 48}\n"
-                    f"Total Parking Fee: {final_str}\n"
-                    f"Payment Status:    {pay_status}"
-                ))
+            dur_hrs = float(fp["duration_hours"]) if fp and fp.get("duration_hours") is not None else hrs
+            overstay_c = float((fp or {}).get("overstay_charge") or 0.0)
+            est_fee = dur_hrs * rate + overstay_c
+            final_str = f"₹{fp['amount']:.2f}" if fp and fp.get("amount") is not None else f"₹{est_fee:.2f} (Estimated)"
+            pay_status = (fp or {}).get("payment_status") or "Unpaid / Pending"
+
+            lbl_desc.config(text=(
+                f"Booking Ref:       #{b['booking_id']} ({b['booking_status']})\n"
+                f"Facility:          {fac.get('name', '-')} ({fac.get('location', '-')})\n"
+                f"Slot Number:       {sl.get('slot_number', '-')}\n"
+                f"Scheduled Time:    {b['booking_date']} | {b['start_time']} - {b['end_time']}\n"
+                f"{'─' * 48}\n"
+                f"Parking Duration:  {dur_hrs:.1f} Hours\n"
+                f"Rate per Hour:     ₹{rate:.2f}\n"
+                f"Overstay Charge:   ₹{overstay_c:.2f}\n"
+                f"{'─' * 48}\n"
+                f"Total Parking Fee: {final_str}\n"
+                f"Payment Status:    {pay_status}"
+            ))
 
         def download_pdf():
             sel_key = combo_b.get()

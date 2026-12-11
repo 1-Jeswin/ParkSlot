@@ -7,7 +7,7 @@ import os
 import sys
 import subprocess
 from shared.config import ICON_PNG_PATH, BASE_DIR
-from shared.database import init_db
+from shared.storage import init_storage
 from shared.ui_helpers import apply_global_styles, center_window
 
 class MainLauncher(tk.Tk):
@@ -35,8 +35,8 @@ class MainLauncher(tk.Tk):
         apply_global_styles(self)
         center_window(self, 760, 540)
 
-        # Ensure database is ready
-        init_db()
+        # Ensure JSON data storage is ready
+        init_storage()
 
         self._build_ui()
 

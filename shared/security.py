@@ -1,6 +1,8 @@
 import hashlib
+import hmac
 import re
 import datetime
+import secrets
 
 try:
     import bcrypt
@@ -9,18 +11,24 @@ except ImportError:
 
 
 def hash_password(password: str) -> str:
-    """Hashes a password using bcrypt (falls back to SHA-256 only if bcrypt unavailable)."""
+    """Hashes a password using bcrypt, or salted scrypt if bcrypt is unavailable."""
     if bcrypt is not None:
         return bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
-    return hashlib.sha256(password.encode("utf-8")).hexdigest()
+    salt = secrets.token_bytes(16)
+    digest = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=2**14, r=8, p=1, dklen=64)
+    return f"scrypt${salt.hex()}${digest.hex()}"
 
 
 def is_bcrypt_hash(hashed_password: str) -> bool:
     return bool(hashed_password and hashed_password.startswith(("$2a$", "$2b$", "$2y$")))
 
 
+def is_scrypt_hash(hashed_password: str) -> bool:
+    return bool(hashed_password and hashed_password.startswith("scrypt$"))
+
+
 def verify_password(plain_password: str, hashed_password: str) -> bool:
-    """Verifies plain_password against bcrypt or legacy SHA-256 hashes."""
+    """Verifies bcrypt, scrypt, or legacy SHA-256 password hashes."""
     if not hashed_password:
         return False
     if is_bcrypt_hash(hashed_password):
@@ -30,19 +38,37 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
             return bcrypt.checkpw(plain_password.encode("utf-8"), hashed_password.encode("utf-8"))
         except Exception:
             return False
-    # Legacy SHA-256 compatibility for existing database accounts
+    if is_scrypt_hash(hashed_password):
+        try:
+            _, salt_hex, digest_hex = hashed_password.split("$", 2)
+            salt = bytes.fromhex(salt_hex)
+            expected = bytes.fromhex(digest_hex)
+            actual = hashlib.scrypt(
+                plain_password.encode("utf-8"), salt=salt, n=2**14, r=8, p=1, dklen=len(expected)
+            )
+            return hmac.compare_digest(actual, expected)
+        except (ValueError, TypeError):
+            return False
     sha = hashlib.sha256(plain_password.encode("utf-8")).hexdigest()
-    return sha == hashed_password
+    return hmac.compare_digest(sha, hashed_password)
 
 
-def upgrade_legacy_password_if_needed(conn, table: str, id_col: str, record_id: int,
+def upgrade_legacy_password_if_needed(collection: str, id_field: str, record_id: int,
                                       plain_password: str, current_hash: str) -> None:
     """Upgrades a legacy SHA-256 password hash to bcrypt on successful login."""
-    if bcrypt is not None and not is_bcrypt_hash(current_hash):
+    if (bcrypt is not None and not is_bcrypt_hash(current_hash)) or (
+        bcrypt is None and not is_scrypt_hash(current_hash)
+    ):
+        from shared.storage import storage_transaction
         new_hash = hash_password(plain_password)
-        cur = conn.cursor()
-        cur.execute(f"UPDATE {table} SET password_hash = ? WHERE {id_col} = ?;", (new_hash, record_id))
-        conn.commit()
+        with storage_transaction() as tx:
+            rows = tx.get(collection)
+            for row in rows:
+                if row.get(id_field) == record_id:
+                    row["password_hash"] = new_hash
+                    tx.mark_dirty(collection)
+                    break
+            tx.commit()
 
 
 # -----------------------------------------------------------------------------
@@ -73,54 +99,56 @@ def validate_vehicle_plate(plate: str) -> bool:
 
 
 # -----------------------------------------------------------------------------
-# Login Attempt Rate Limiting & Lockout
+# Login Attempt Rate Limiting & Lockout (JSON-backed)
 # -----------------------------------------------------------------------------
-def check_login_lockout(conn, role: str, identifier: str) -> tuple[bool, str]:
+def check_login_lockout(role: str, identifier: str) -> tuple[bool, str]:
     """Returns (is_locked, message). Clears expired lockouts automatically."""
+    from shared.storage import storage_transaction
     key = f"{role}:{identifier.lower()}"
-    cur = conn.cursor()
-    cur.execute("SELECT failed_count, locked_until FROM login_attempts WHERE attempt_key = ?;", (key,))
-    row = cur.fetchone()
-    if not row or not row["locked_until"]:
-        return False, ""
-    try:
-        locked_dt = datetime.datetime.fromisoformat(row["locked_until"])
-        now = datetime.datetime.now()
-        if now < locked_dt:
-            mins_left = max(1, int((locked_dt - now).total_seconds() // 60) + 1)
-            return True, f"Too many failed login attempts. Try again in ~{mins_left} minute(s)."
-        cur.execute("DELETE FROM login_attempts WHERE attempt_key = ?;", (key,))
-        conn.commit()
-    except Exception:
-        pass
+    with storage_transaction() as tx:
+        attempts = tx.get("login_attempts")
+        rec = attempts.get(key)
+        if not rec or not rec.get("locked_until"):
+            return False, ""
+        try:
+            locked_dt = datetime.datetime.fromisoformat(rec["locked_until"])
+            now = datetime.datetime.now()
+            if now < locked_dt:
+                mins_left = max(1, int((locked_dt - now).total_seconds() // 60) + 1)
+                return True, f"Too many failed login attempts. Try again in ~{mins_left} minute(s)."
+            del attempts[key]
+            tx.mark_dirty("login_attempts")
+            tx.commit()
+        except Exception:
+            pass
     return False, ""
 
 
-def record_failed_login(conn, role: str, identifier: str,
+def record_failed_login(role: str, identifier: str,
                         max_attempts: int = 5, lockout_minutes: int = 5) -> str:
     """Increments failed login count and locks account temporarily after threshold."""
+    from shared.storage import storage_transaction
     key = f"{role}:{identifier.lower()}"
-    cur = conn.cursor()
-    cur.execute("SELECT failed_count FROM login_attempts WHERE attempt_key = ?;", (key,))
-    row = cur.fetchone()
-    count = (row["failed_count"] if row else 0) + 1
-    locked_until = None
-    msg = f"Invalid credentials. ({count}/{max_attempts} attempts)"
-    if count >= max_attempts:
-        locked_until = (datetime.datetime.now() + datetime.timedelta(minutes=lockout_minutes)).isoformat()
-        msg = f"Account temporarily locked for {lockout_minutes} minutes due to {max_attempts} failed attempts."
-    cur.execute(
-        """INSERT INTO login_attempts (attempt_key, failed_count, locked_until)
-           VALUES (?, ?, ?)
-           ON CONFLICT(attempt_key) DO UPDATE SET failed_count = excluded.failed_count, locked_until = excluded.locked_until;""",
-        (key, count, locked_until)
-    )
-    conn.commit()
-    return msg
+    with storage_transaction() as tx:
+        attempts = tx.get("login_attempts")
+        count = int(attempts.get(key, {}).get("failed_count", 0)) + 1
+        locked_until = None
+        msg = f"Invalid credentials. ({count}/{max_attempts} attempts)"
+        if count >= max_attempts:
+            locked_until = (datetime.datetime.now() + datetime.timedelta(minutes=lockout_minutes)).isoformat()
+            msg = f"Account temporarily locked for {lockout_minutes} minutes due to {max_attempts} failed attempts."
+        attempts[key] = {"failed_count": count, "locked_until": locked_until}
+        tx.mark_dirty("login_attempts")
+        tx.commit()
+        return msg
 
 
-def clear_login_attempts(conn, role: str, identifier: str) -> None:
+def clear_login_attempts(role: str, identifier: str) -> None:
+    from shared.storage import storage_transaction
     key = f"{role}:{identifier.lower()}"
-    cur = conn.cursor()
-    cur.execute("DELETE FROM login_attempts WHERE attempt_key = ?;", (key,))
-    conn.commit()
+    with storage_transaction() as tx:
+        attempts = tx.get("login_attempts")
+        if key in attempts:
+            del attempts[key]
+            tx.mark_dirty("login_attempts")
+            tx.commit()

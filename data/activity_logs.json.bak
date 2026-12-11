@@ -1,0 +1,98 @@
+[
+  {
+    "activity_id": 1,
+    "role": "User",
+    "actor_id": 4,
+    "action": "Account registered",
+    "details": "",
+    "created_at": "2026-12-09 18:06:40"
+  },
+  {
+    "activity_id": 2,
+    "role": "User",
+    "actor_id": 4,
+    "action": "Login",
+    "details": "",
+    "created_at": "2026-12-09 18:06:54"
+  },
+  {
+    "activity_id": 3,
+    "role": "User",
+    "actor_id": 4,
+    "action": "Booking created",
+    "details": "Booking #3, slot A02",
+    "created_at": "2026-12-09 18:08:28"
+  },
+  {
+    "activity_id": 4,
+    "role": "User",
+    "actor_id": 4,
+    "action": "Login",
+    "details": "",
+    "created_at": "2026-12-09 18:58:50"
+  },
+  {
+    "activity_id": 5,
+    "role": "System",
+    "actor_id": 0,
+    "action": "Booking expired",
+    "details": "Booking #3",
+    "created_at": "2026-12-09 18:58:50"
+  },
+  {
+    "activity_id": 6,
+    "role": "User",
+    "actor_id": 4,
+    "action": "Booking created",
+    "details": "Booking #4, slot A03",
+    "created_at": "2026-12-09 18:59:08"
+  },
+  {
+    "activity_id": 7,
+    "role": "User",
+    "actor_id": 4,
+    "action": "Logout",
+    "details": "",
+    "created_at": "2026-12-09 19:03:59"
+  },
+  {
+    "activity_id": 8,
+    "role": "Owner",
+    "actor_id": 1,
+    "action": "Login",
+    "details": "",
+    "created_at": "2026-12-09 19:04:18"
+  },
+  {
+    "activity_id": 9,
+    "role": "Owner",
+    "actor_id": 1,
+    "action": "Logout",
+    "details": "",
+    "created_at": "2026-12-09 19:08:46"
+  },
+  {
+    "activity_id": 10,
+    "role": "Admin",
+    "actor_id": 1,
+    "action": "Login",
+    "details": "",
+    "created_at": "2026-12-09 19:08:58"
+  },
+  {
+    "activity_id": 11,
+    "role": "Admin",
+    "actor_id": 1,
+    "action": "User status changed",
+    "details": "User #2: Suspended",
+    "created_at": "2026-12-09 19:11:01"
+  },
+  {
+    "activity_id": 12,
+    "role": "Admin",
+    "actor_id": 1,
+    "action": "User status changed",
+    "details": "User #2: Active",
+    "created_at": "2026-12-09 19:11:08"
+  }
+]

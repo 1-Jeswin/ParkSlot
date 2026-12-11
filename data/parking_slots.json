@@ -1,0 +1,82 @@
+[
+  {
+    "slot_id": 1,
+    "facility_id": 1,
+    "slot_number": "A01",
+    "vehicle_type": "Car",
+    "floor_zone": "Ground Floor",
+    "current_status": "Occupied"
+  },
+  {
+    "slot_id": 2,
+    "facility_id": 1,
+    "slot_number": "A02",
+    "vehicle_type": "Car",
+    "floor_zone": "Ground Floor",
+    "current_status": "Available"
+  },
+  {
+    "slot_id": 3,
+    "facility_id": 1,
+    "slot_number": "A03",
+    "vehicle_type": "Car",
+    "floor_zone": "Ground Floor",
+    "current_status": "Available"
+  },
+  {
+    "slot_id": 4,
+    "facility_id": 1,
+    "slot_number": "A04",
+    "vehicle_type": "Car",
+    "floor_zone": "Ground Floor",
+    "current_status": "Available"
+  },
+  {
+    "slot_id": 5,
+    "facility_id": 1,
+    "slot_number": "A05",
+    "vehicle_type": "Car",
+    "floor_zone": "Ground Floor",
+    "current_status": "Available"
+  },
+  {
+    "slot_id": 6,
+    "facility_id": 1,
+    "slot_number": "B01",
+    "vehicle_type": "Bike",
+    "floor_zone": "Basement 1",
+    "current_status": "Available"
+  },
+  {
+    "slot_id": 7,
+    "facility_id": 1,
+    "slot_number": "B02",
+    "vehicle_type": "Bike",
+    "floor_zone": "Basement 1",
+    "current_status": "Available"
+  },
+  {
+    "slot_id": 8,
+    "facility_id": 1,
+    "slot_number": "B03",
+    "vehicle_type": "Bike",
+    "floor_zone": "Basement 1",
+    "current_status": "Available"
+  },
+  {
+    "slot_id": 9,
+    "facility_id": 1,
+    "slot_number": "B04",
+    "vehicle_type": "Bike",
+    "floor_zone": "Basement 1",
+    "current_status": "Available"
+  },
+  {
+    "slot_id": 10,
+    "facility_id": 1,
+    "slot_number": "B05",
+    "vehicle_type": "Bike",
+    "floor_zone": "Basement 1",
+    "current_status": "Available"
+  }
+]

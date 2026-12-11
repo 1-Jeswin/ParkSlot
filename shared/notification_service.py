@@ -1,10 +1,28 @@
 import smtplib
 from email.message import EmailMessage
-from shared.database import get_db_connection, get_setting
+from shared.storage import read_collection, storage_transaction, next_id, now_str, get_setting
+
+
+def append_notification(tx, recipient_role: str, recipient_id: int, title: str,
+                        message: str, event_type: str = "info") -> int:
+    notifs = tx.get("notifications")
+    notification_id = next_id(notifs, "notification_id")
+    notifs.append({
+        "notification_id": notification_id,
+        "recipient_role": recipient_role,
+        "recipient_id": recipient_id,
+        "title": title,
+        "message": message,
+        "event_type": event_type,
+        "is_read": 0,
+        "created_at": now_str(),
+    })
+    tx.mark_dirty("notifications")
+    return notification_id
 
 
 def send_email_if_configured(to_email: str, subject: str, body: str) -> bool:
-    """Sends an email via SMTP if configured in admin_settings. Returns True if sent."""
+    """Sends an email via SMTP if configured in settings.json. Returns True if sent."""
     if not to_email:
         return False
     host = get_setting("smtp_host", "").strip()
@@ -39,76 +57,52 @@ def send_email_if_configured(to_email: str, subject: str, body: str) -> bool:
 def create_notification(recipient_role: str, recipient_id: int, title: str,
                         message: str, event_type: str = "info",
                         email_address: str = None, send_email: bool = True) -> int:
-    """Stores an in-app notification and optionally sends an email."""
-    conn = get_db_connection()
-    try:
-        cur = conn.cursor()
-        cur.execute(
-            """INSERT INTO notifications (recipient_role, recipient_id, title, message, event_type, is_read)
-               VALUES (?, ?, ?, ?, ?, 0);""",
-            (recipient_role, recipient_id, title, message, event_type)
-        )
-        nid = cur.lastrowid
-        conn.commit()
-    finally:
-        conn.close()
+    """Stores an in-app notification in data/notifications.json and optionally sends an email."""
+    with storage_transaction() as tx:
+        nid = append_notification(tx, recipient_role, recipient_id, title, message, event_type)
 
-    if send_email:
-        if not email_address and recipient_role in ("User", "Owner"):
-            conn2 = get_db_connection()
-            try:
-                cur2 = conn2.cursor()
-                tbl = "users" if recipient_role == "User" else "owners"
-                col = "user_id" if recipient_role == "User" else "owner_id"
-                cur2.execute(f"SELECT email FROM {tbl} WHERE {col} = ?;", (recipient_id,))
-                r = cur2.fetchone()
-                if r:
-                    email_address = r["email"]
-            finally:
-                conn2.close()
-        if email_address:
-            send_email_if_configured(email_address, title, message)
+        if send_email and not email_address and recipient_role in ("User", "Owner"):
+            col_name = "users" if recipient_role == "User" else "owners"
+            id_field = "user_id" if recipient_role == "User" else "owner_id"
+            for rec in tx.get(col_name):
+                if rec.get(id_field) == recipient_id:
+                    email_address = rec.get("email")
+                    break
+        tx.commit()
+
+    if send_email and email_address:
+        send_email_if_configured(email_address, title, message)
 
     return nid
 
 
 def get_notifications(recipient_role: str, recipient_id: int, unread_only: bool = False) -> list:
-    conn = get_db_connection()
-    try:
-        cur = conn.cursor()
-        sql = """SELECT notification_id, title, message, event_type, is_read, created_at
-                 FROM notifications
-                 WHERE recipient_role = ? AND recipient_id = ?"""
-        if unread_only:
-            sql += " AND is_read = 0"
-        sql += " ORDER BY notification_id DESC LIMIT 100;"
-        cur.execute(sql, (recipient_role, recipient_id))
-        return [dict(r) for r in cur.fetchall()]
-    finally:
-        conn.close()
+    notifs = read_collection("notifications")
+    filtered = [
+        n for n in notifs
+        if n.get("recipient_role") == recipient_role and n.get("recipient_id") == recipient_id
+        and (not unread_only or not n.get("is_read"))
+    ]
+    filtered.sort(key=lambda n: n.get("notification_id", 0), reverse=True)
+    return filtered[:100]
 
 
 def get_unread_count(recipient_role: str, recipient_id: int) -> int:
-    conn = get_db_connection()
-    try:
-        cur = conn.cursor()
-        cur.execute(
-            "SELECT COUNT(*) FROM notifications WHERE recipient_role = ? AND recipient_id = ? AND is_read = 0;",
-            (recipient_role, recipient_id)
-        )
-        return cur.fetchone()[0]
-    finally:
-        conn.close()
+    notifs = read_collection("notifications")
+    return sum(
+        1 for n in notifs
+        if n.get("recipient_role") == recipient_role and n.get("recipient_id") == recipient_id and not n.get("is_read")
+    )
 
 
 def mark_all_read(recipient_role: str, recipient_id: int) -> None:
-    conn = get_db_connection()
-    try:
-        cur = conn.cursor()
-        cur.execute(
-            "UPDATE notifications SET is_read = 1 WHERE recipient_role = ? AND recipient_id = ?;",
-            (recipient_role, recipient_id)
-        )
-        conn.commit()
-    finally:
-        conn.close()
+    with storage_transaction() as tx:
+        notifs = tx.get("notifications")
+        changed = False
+        for n in notifs:
+            if n.get("recipient_role") == recipient_role and n.get("recipient_id") == recipient_id and not n.get("is_read"):
+                n["is_read"] = 1
+                changed = True
+        if changed:
+            tx.mark_dirty("notifications")
+            tx.commit()

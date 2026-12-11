@@ -1,0 +1,16 @@
+[
+  {
+    "rate_id": 1,
+    "facility_id": 1,
+    "vehicle_type": "Car",
+    "rate_per_hour": 30.0,
+    "updated_at": "2026-12-09 16:14:22"
+  },
+  {
+    "rate_id": 2,
+    "facility_id": 1,
+    "vehicle_type": "Bike",
+    "rate_per_hour": 15.0,
+    "updated_at": "2026-12-09 16:14:22"
+  }
+]

@@ -2,7 +2,7 @@ import tkinter as tk
 import customtkinter as ctk
 from matplotlib.figure import Figure
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
-from shared.database import get_db_connection
+from shared.storage import read_collection
 
 
 class AnalyticsDashboardFrame(tk.Frame):
@@ -18,98 +18,70 @@ class AnalyticsDashboardFrame(tk.Frame):
         self._build_ui()
 
     def _query_metrics(self) -> dict:
-        conn = get_db_connection()
-        try:
-            cur = conn.cursor()
-            owner_filter = "WHERE pf.owner_id = ?" if self.owner_id is not None else ""
-            params = (self.owner_id,) if self.owner_id is not None else ()
+        facs = read_collection("facilities")
+        if self.owner_id is not None:
+            fac_ids = {f["facility_id"] for f in facs if f.get("owner_id") == self.owner_id}
+            scoped_facs = [f for f in facs if f.get("owner_id") == self.owner_id]
+        else:
+            fac_ids = {f["facility_id"] for f in facs}
+            scoped_facs = facs
 
-            cur.execute(
-                f"""SELECT ps.current_status, COUNT(*)
-                    FROM parking_slots ps
-                    JOIN parking_facilities pf ON ps.facility_id = pf.facility_id
-                    {owner_filter}
-                    GROUP BY ps.current_status;""",
-                params
-            )
-            slot_counts = dict(cur.fetchall())
+        slots = [s for s in read_collection("parking_slots") if s.get("facility_id") in fac_ids]
+        slot_map = {s["slot_id"]: s for s in slots}
+        fac_map = {f["facility_id"]: f for f in scoped_facs}
 
-            cur.execute(
-                f"""SELECT COUNT(b.booking_id)
-                    FROM bookings b
-                    JOIN parking_slots ps ON b.slot_id = ps.slot_id
-                    JOIN parking_facilities pf ON ps.facility_id = pf.facility_id
-                    {owner_filter};""",
-                params
-            )
-            total_bookings = cur.fetchone()[0]
+        slot_counts = {}
+        for s in slots:
+            st = s.get("current_status", "Available")
+            slot_counts[st] = slot_counts.get(st, 0) + 1
 
-            # Daily revenue (last 14 days)
-            cur.execute(
-                f"""SELECT date(fp.paid_at) AS d, COALESCE(SUM(fp.amount), 0.0)
-                    FROM fees_payments fp
-                    JOIN parking_sessions sess ON fp.session_id = sess.session_id
-                    JOIN bookings b ON sess.booking_id = b.booking_id
-                    JOIN parking_slots ps ON b.slot_id = ps.slot_id
-                    JOIN parking_facilities pf ON ps.facility_id = pf.facility_id
-                    {owner_filter}
-                    GROUP BY date(fp.paid_at)
-                    ORDER BY d ASC LIMIT 14;""",
-                params
-            )
-            daily_rev = cur.fetchall()
+        bookings = [b for b in read_collection("bookings") if b.get("slot_id") in slot_map]
+        booking_map = {b["booking_id"]: b for b in bookings}
+        total_bookings = len(bookings)
 
-            # Monthly revenue
-            cur.execute(
-                f"""SELECT strftime('%Y-%m', fp.paid_at) AS m, COALESCE(SUM(fp.amount), 0.0)
-                    FROM fees_payments fp
-                    JOIN parking_sessions sess ON fp.session_id = sess.session_id
-                    JOIN bookings b ON sess.booking_id = b.booking_id
-                    JOIN parking_slots ps ON b.slot_id = ps.slot_id
-                    JOIN parking_facilities pf ON ps.facility_id = pf.facility_id
-                    {owner_filter}
-                    GROUP BY m
-                    ORDER BY m ASC LIMIT 12;""",
-                params
-            )
-            monthly_rev = cur.fetchall()
+        sessions = {s["session_id"]: s for s in read_collection("sessions") if s.get("booking_id") in booking_map}
+        payments = [p for p in read_collection("payments") if p.get("session_id") in sessions]
 
-            # Top facilities
-            cur.execute(
-                f"""SELECT pf.name, COUNT(b.booking_id) AS cnt
-                    FROM parking_facilities pf
-                    LEFT JOIN parking_slots ps ON pf.facility_id = ps.facility_id
-                    LEFT JOIN bookings b ON ps.slot_id = b.slot_id
-                    {owner_filter}
-                    GROUP BY pf.facility_id
-                    ORDER BY cnt DESC LIMIT 6;""",
-                params
-            )
-            top_facs = cur.fetchall()
+        daily_totals = {}
+        monthly_totals = {}
+        for p in payments:
+            paid_at = str(p.get("paid_at") or "")
+            amt = float(p.get("amount") or 0.0)
+            if len(paid_at) >= 10:
+                d = paid_at[:10]
+                m = paid_at[:7]
+                daily_totals[d] = daily_totals.get(d, 0.0) + amt
+                monthly_totals[m] = monthly_totals.get(m, 0.0) + amt
 
-            # Vehicle type stats
-            cur.execute(
-                f"""SELECT v.vehicle_type, COUNT(b.booking_id)
-                    FROM bookings b
-                    JOIN vehicles v ON b.vehicle_id = v.vehicle_id
-                    JOIN parking_slots ps ON b.slot_id = ps.slot_id
-                    JOIN parking_facilities pf ON ps.facility_id = pf.facility_id
-                    {owner_filter}
-                    GROUP BY v.vehicle_type;""",
-                params
-            )
-            veh_stats = cur.fetchall()
+        daily_rev = sorted(daily_totals.items())[-14:]
+        monthly_rev = sorted(monthly_totals.items())[-12:]
 
-            return {
-                "slot_counts": slot_counts,
-                "total_bookings": total_bookings,
-                "daily_rev": daily_rev,
-                "monthly_rev": monthly_rev,
-                "top_facs": top_facs,
-                "veh_stats": veh_stats,
-            }
-        finally:
-            conn.close()
+        fac_booking_counts = {f["facility_id"]: 0 for f in scoped_facs}
+        for b in bookings:
+            sl = slot_map.get(b["slot_id"])
+            if sl and sl["facility_id"] in fac_booking_counts:
+                fac_booking_counts[sl["facility_id"]] += 1
+        top_facs = sorted(
+            [(fac_map[fid]["name"], cnt) for fid, cnt in fac_booking_counts.items()],
+            key=lambda x: x[1],
+            reverse=True
+        )[:6]
+
+        vehicles = {v["vehicle_id"]: v for v in read_collection("vehicles")}
+        veh_counts = {}
+        for b in bookings:
+            vt = vehicles.get(b["vehicle_id"], {}).get("vehicle_type", "Other")
+            veh_counts[vt] = veh_counts.get(vt, 0) + 1
+        veh_stats = list(veh_counts.items())
+
+        return {
+            "slot_counts": slot_counts,
+            "total_bookings": total_bookings,
+            "daily_rev": daily_rev,
+            "monthly_rev": monthly_rev,
+            "top_facs": top_facs,
+            "veh_stats": veh_stats,
+        }
 
     def _build_ui(self):
         scroll = ctk.CTkScrollableFrame(self, fg_color=self.bg, corner_radius=0)

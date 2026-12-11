@@ -1,0 +1,42 @@
+[
+  {
+    "user_id": 1,
+    "full_name": "Indrajith Nair",
+    "email": "indrajith@example.com",
+    "phone_number": "9123456789",
+    "username": "indrajith",
+    "password_hash": "$2b$12$ZWSuAyzyvcvLbfrFGZdMzep9V9e/K380/eltG5ZSrmD83fXCXjcYm",
+    "account_status": "Active",
+    "created_at": "2026-12-09 16:14:22"
+  },
+  {
+    "user_id": 2,
+    "full_name": "JSON Test Driver",
+    "email": "jsontest@example.com",
+    "phone_number": "9876501234",
+    "username": "jsontestuser",
+    "password_hash": "$2b$12$AgkRQnzXBI2/DGibnq//ueSN1FliS.Wwn52yV91VukzCVFe9MuZ4y",
+    "account_status": "Active",
+    "created_at": "2026-12-09 16:15:16"
+  },
+  {
+    "user_id": 3,
+    "full_name": "Babu",
+    "email": "babu@gmail.com",
+    "phone_number": "8848516870",
+    "username": "babu1",
+    "password_hash": "$2b$12$P58uLwD5lH4CqteOJ/Yey.KMvH5q9887s7Lui9BGd6bYH1JqWVbeC",
+    "account_status": "Active",
+    "created_at": "2026-12-09 16:17:13"
+  },
+  {
+    "user_id": 4,
+    "full_name": "sabu",
+    "email": "sabu@gmail.com",
+    "phone_number": "8848515870",
+    "username": "sabu1",
+    "password_hash": "$2b$12$uw.t/869LcI8P3J4.yrNPOVsrCQQ.l3072hz0Nov9Yn.JEDOOWwr6",
+    "account_status": "Active",
+    "created_at": "2026-12-09 18:06:40"
+  }
+]
